@@ -262,7 +262,14 @@ def selected(db, ch, item, mode, start, end):
     return guide, site, fetched
 
 
+def playlist_item_mode(item, mode):
+    if item.get("followVerifiedFeedEpg") is True and not item.get("epgOverride"):
+        return "automatic"
+    return mode
+
+
 def selected_mapping(db, ch, item, mode, start, end):
+    mode = playlist_item_mode(item, mode)
     feed = ch.get("sourceFeedId") or ch["id"]
     config = item.get("epgOverride") or ch.get("epgOverride") or {}
     if config.get("removed"):

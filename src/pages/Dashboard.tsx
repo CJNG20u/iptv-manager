@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { EpgCoverageDashboard } from '../components/EpgCoverageDashboard';
+import { WorkspaceEpgPlaylistModal } from '../components/WorkspaceEpgPlaylistModal';
 import { formatRelativeTime } from '../components/ChannelVisuals';
 import { computePlaylistStats } from '../services/playlistSerializer';
 
@@ -36,6 +37,7 @@ export const Dashboard: React.FC = () => {
   } = useApp();
 
   const [chartDimension, setChartDimension] = useState<'country' | 'category'>('country');
+  const [epgPlaylistOpen, setEpgPlaylistOpen] = useState(false);
 
   const stats = useMemo(() => {
     const totalChannels = channels.length;
@@ -217,6 +219,14 @@ export const Dashboard: React.FC = () => {
             <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
               {stateReady ? `${stats.verifiedEpg} verified · ${stats.partialEpg} partial` : 'Loading EPG status…'}
             </p>
+            <button
+              onClick={() => setEpgPlaylistOpen(true)}
+              disabled={!stateReady}
+              className="mt-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600/12 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/20 disabled:opacity-50 whitespace-nowrap"
+            >
+              <ListPlus className="w-3.5 h-3.5" />
+              <span>View &amp; Add to Playlist</span>
+            </button>
           </div>
 
           <div className="bg-white dark:bg-[#171A1D] p-5">
@@ -673,6 +683,12 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
       </section>
+
+      <WorkspaceEpgPlaylistModal
+        open={epgPlaylistOpen}
+        onClose={() => setEpgPlaylistOpen(false)}
+        metricCount={stats.channelsWithEpg}
+      />
     </div>
   );
 };

@@ -194,11 +194,7 @@ def state(include_activity: bool = True):
                                      providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
                                                                 or config.get("exactXmltvId")),
                                      lastRefresh=assessment.fetched, locked=bool(config.get("locked"))))
-        workspace_ids = {row[0] for row in db.execute("""SELECT id FROM documents WHERE kind='channel'
-            AND (json_extract(body,'$.streamStatus')='verified' OR json_type(body,'$.epgOverride')='object')""")}
-        workspace_ids.update(row[0] for row in db.execute("""SELECT result.key FROM documents run,
-            json_each(run.body,'$.results') result WHERE run.kind='discovery'
-            AND (json_extract(result.value,'$.streamVerified')=1 OR json_extract(result.value,'$.epgVerified')=1)"""))
+        workspace_ids = discovery.workspace_channel_ids(db)
         for cid in sorted(workspace_ids - channels.keys()):
             ch = channel(db, cid)
             if ch:
@@ -250,6 +246,34 @@ def discover_ids(countries: str = "", q: str = "", category: str = "All", langua
                                         scope=scope, stream_status=stream_status, epg_status=epg_status,
                                         resolution=resolution, include_international=include_international))
     return {"ids": result, "total": len(result)}
+
+
+def workspace_epg_filters(countries, q, category, stream_status):
+    return dict(countries=[code.strip() for code in countries.split(",") if code.strip()],
+                q=q.strip()[:200], category=category, stream_status=stream_status)
+
+
+@app.get(API + "/workspace/epg-channels")
+def workspace_epg_channels(countries: str = "", q: str = "", category: str = "All",
+                           stream_status: str = "All", page: int = 0,
+                           sort: Literal["name_asc", "name_desc"] = "name_asc"):
+    with database() as db:
+        db.execute("BEGIN")
+        result = discovery.workspace_epg_query(
+            db, workspace_epg_filters(countries, q, category, stream_status),
+            max(0, min(page, 100000)), 50, sort)
+    return result
+
+
+@app.get(API + "/workspace/epg-channels/ids")
+def workspace_epg_channel_ids(countries: str = "", q: str = "", category: str = "All",
+                              stream_status: str = "All"):
+    with database() as db:
+        db.execute("BEGIN")
+        matches = discovery.workspace_epg_matches(
+            db, workspace_epg_filters(countries, q, category, stream_status))
+    ids = sorted(ch["id"] for ch, _ in matches)
+    return {"ids": ids, "total": len(ids)}
 
 
 @app.post(API + "/discovery/preview")
@@ -357,7 +381,7 @@ def save_playlist(pid: str, value: dict):
     return value
 
 
-def persist_playlist(db, playlist, existing):
+def persist_playlist(db, playlist, existing, *, verified_items=None, publication_jobs=None):
     try:
         validate_organization(playlist)
     except ValueError as error:
@@ -384,33 +408,136 @@ def persist_playlist(db, playlist, existing):
     playlist.update(updatedAt=timestamp(), provenance="verified_backend")
     put(db, "playlist", playlist)
     for dep in collect(db, "deployment"):
-        if dep["playlistId"] == pid:
-            enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
+        if dep["playlistId"] != pid or (verified_items is not None and dep["status"] == "paused"):
+            continue
+        args = {"id": dep["id"]}
+        if verified_items is not None:
+            args.update(requiredEpgItems=verified_items, preserveGuide=True)
+        job = enqueue(db, "deployment_refresh", "Publish playlist changes", args, dep["id"])
+        if publication_jobs is not None:
+            publication_jobs.append(job)
     return channels
+
+
+def playlist_addition_ids(value):
+    ids = value.get("channelIds")
+    if not isinstance(ids, list) or len(ids) > 10000 or any(not isinstance(cid, str) for cid in ids):
+        raise HTTPException(422, "Provide up to 10000 feed IDs")
+    return list(dict.fromkeys(ids))
+
+
+def stream_health_bucket(ch):
+    status = ch.get("streamStatus")
+    if status == "verified":
+        return "working"
+    if status in discovery.FAILED_STREAMS:
+        return "unavailable"
+    if status == "not_tested":
+        return "untested"
+    return "unverified"
+
+
+def verified_addition_preview(db, playlist, ids):
+    present = set()
+    for item in playlist["items"]:
+        existing = channel(db, item["channelId"])
+        present.add(discovery.feed_id(existing) if existing else item["channelId"])
+    start = engine.now()
+    new_ids = []
+    seen = set()
+    existing_count = repeated = 0
+    selected_health = {"working": 0, "unavailable": 0, "untested": 0, "unverified": 0}
+    new_health = dict(selected_health)
+    for cid in ids:
+        ch = channel_or_404(db, cid)
+        if discovery.assess_epg(db, ch, start, consider_potential=False).status not in discovery.VERIFIED_EPG_STATUSES:
+            raise HTTPException(409, "A selected feed no longer has verified EPG. Refresh the selection and try again.")
+        health = stream_health_bucket(ch)
+        selected_health[health] += 1
+        feed = discovery.feed_id(ch)
+        if feed in present:
+            existing_count += 1
+        elif feed in seen:
+            repeated += 1
+        else:
+            new_ids.append(cid)
+            new_health[health] += 1
+        seen.add(feed)
+    return {"selected": len(ids), "existing": existing_count, "repeated": repeated,
+            "newCount": len(new_ids), "newIds": new_ids,
+            "working": selected_health["working"], "unavailable": selected_health["unavailable"],
+            "untested": selected_health["untested"], "unverified": selected_health["unverified"],
+            "workingNew": new_health["working"], "unavailableNew": new_health["unavailable"],
+            "untestedNew": new_health["untested"], "unverifiedNew": new_health["unverified"],
+            "finalCount": len(playlist["items"]) + len(new_ids), "playlistUpdatedAt": playlist["updatedAt"]}
+
+
+@app.post(API + "/playlists/{pid}/items/preview")
+def preview_verified_additions(pid: str, value: dict):
+    ids = playlist_addition_ids(value)
+    with database() as db:
+        db.execute("BEGIN")
+        return verified_addition_preview(db, require(db, "playlist", pid), ids)
 
 
 @app.post(API + "/playlists/{pid}/items")
 def append_playlist_channels(pid: str, value: dict):
-    ids = value.get("channelIds")
-    if not isinstance(ids, list) or len(ids) > 10000 or any(not isinstance(cid, str) for cid in ids):
-        raise HTTPException(422, "Provide up to 10000 feed IDs")
+    ids = playlist_addition_ids(value)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         existing = require(db, "playlist", pid)
-        present = {item["channelId"] for item in existing["items"]}
+        verified = value.get("verifiedWorkspace") is True
+        if verified:
+            preview = verified_addition_preview(db, existing, ids)
+            if preview["newIds"] and preview != value.get("expectedPreview"):
+                raise HTTPException(409, "The playlist or selection changed. Review a new preview before adding.")
+            ids = preview["newIds"]
+        else:
+            present = {item["channelId"] for item in existing["items"]}
+            ids = [cid for cid in ids if cid not in present]
         assignment = {"organization": value.get("organization", "country_category"), "folderId": value.get("folderId")}
-        additions = [dict(itemId=uuid4().hex, channelId=cid, **assignment)
-                     for cid in dict.fromkeys(ids) if cid not in present]
+        additions = [dict(itemId=uuid4().hex, channelId=cid, **assignment) for cid in ids]
         playlist = existing
         added_channels = []
+        publication_jobs = []
         if additions:
+            if verified:
+                for item in additions:
+                    item["followVerifiedFeedEpg"] = True
             items = [*existing["items"], *additions]
             if len(items) > 10000:
                 raise HTTPException(422, "Invalid playlist items")
             playlist = {**existing, "items": items}
-            channels = persist_playlist(db, playlist, existing)
+            if verified:
+                channels = persist_playlist(db, playlist, existing, verified_items=[item["itemId"] for item in additions],
+                                            publication_jobs=publication_jobs)
+            else:
+                channels = persist_playlist(db, playlist, existing)
             added_channels = [channels[item["channelId"]] for item in additions]
-    return {"playlist": playlist, "added": len(additions), "channels": added_channels}
+    result = {"playlist": playlist, "added": len(additions), "channels": added_channels}
+    if verified:
+        result["jobs"] = publication_jobs
+    return result
+
+
+@app.post(API + "/playlists/{pid}/sync-epg")
+def sync_playlist_epg(pid: str):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        playlist = require(db, "playlist", pid)
+        if not any(item.get("enabled") is not False for item in playlist["items"]):
+            raise HTTPException(422, "The playlist has no enabled channels.")
+        targets = [dep for dep in collect(db, "deployment")
+                   if dep["playlistId"] == pid and dep["status"] != "paused"]
+        specifications = [("deployment_refresh", dep["id"], {"id": dep["id"], "preserveGuide": True})
+                          for dep in targets] or [("epg_retrieval", pid, {"playlistId": pid})]
+        jobs = []
+        for kind, related, args in specifications:
+            pending = db.execute("""SELECT body FROM jobs WHERE status IN ('queued','running')
+                AND json_extract(body,'$.relatedId')=? AND json_extract(body,'$.title')='Sync playlist EPG'
+                AND json_extract(body,'$.type')=? LIMIT 1""", (related, kind)).fetchone()
+            jobs.append(json.loads(pending[0]) if pending else enqueue(db, kind, "Sync playlist EPG", args, related))
+    return {"jobs": jobs}
 
 
 @app.delete(API + "/playlists/{pid}")
@@ -911,6 +1038,22 @@ def refresh_deployment(did: str):
         if not get(db, "playlist", dep["playlistId"]):
             raise HTTPException(409, "The source playlist was deleted")
         return enqueue(db, "deployment_refresh", "Refresh playlist now", {"id": did}, did)
+
+
+@app.post(API + "/deployments/{did}/sync-epg")
+def sync_deployment_epg(did: str):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        dep = require(db, "deployment", did)
+        if not get(db, "playlist", dep["playlistId"]):
+            raise HTTPException(409, "The source playlist was deleted")
+        pending = db.execute("""SELECT body FROM jobs WHERE status IN ('queued','running')
+            AND json_extract(body,'$.relatedId')=? AND json_extract(body,'$.type')='deployment_refresh'
+            AND json_extract(body,'$.title')='Sync deployment EPG' LIMIT 1""", (did,)).fetchone()
+        job = json.loads(pending[0]) if pending else enqueue(
+            db, "deployment_refresh", "Sync deployment EPG",
+            {"id": did, "preserveGuide": True}, did)
+    return {"jobs": [job]}
 
 
 @app.post(API + "/deployments/{did}/restore/{version}")

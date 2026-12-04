@@ -71,6 +71,7 @@ export const Playlists: React.FC = () => {
     importPlaylist,
     updatePlaylist,
     addChannelsToPlaylist,
+    syncPlaylistEpg,
     addCustomChannel,
     duplicatePlaylist,
     deletePlaylist,
@@ -582,6 +583,14 @@ export const Playlists: React.FC = () => {
             >
               <Code className="w-3.5 h-3.5" />
               <span>Preview M3U / XMLTV</span>
+            </button>
+            <button
+              onClick={() => void syncPlaylistEpg(activePlaylist.id)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
+              title="Refresh verified EPG schedules and the published guide without changing playlist membership"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Sync EPG</span>
             </button>
             <button
               onClick={() => handleExportM3u(activePlaylist)}
@@ -1742,6 +1751,14 @@ export const Playlists: React.FC = () => {
                     >
                       <Rocket className="w-3.5 h-3.5" />
                       <span>Deploy</span>
+                    </button>
+                    <button
+                      onClick={() => void syncPlaylistEpg(pl.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830] whitespace-nowrap"
+                      title="Refresh verified EPG schedules and preserve playlist membership"
+                    >
+                      <CalendarSearch className="w-3.5 h-3.5" />
+                      <span>Sync EPG</span>
                     </button>
                   </div>
 

@@ -75,6 +75,7 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
         cancellation.check(cancelled)
         if item.get("enabled") is False:
             continue
+        item_mode = schedules.playlist_item_mode(item, mode)
         feed = ch.get("sourceFeedId") or ch["id"]
         config = item.get("epgOverride") or ch.get("epgOverride") or {}
         if config.get("removed"):
@@ -91,7 +92,7 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
                 errors.add("Custom XMLTV retrieval failed")
             continue
         with database() as db:
-            selected_guide, selected_provider, _ = schedules.selected(db, ch, item, mode, start, end)
+            selected_guide, selected_provider, _ = schedules.selected(db, ch, item, item_mode, start, end)
         if selected_provider and selected_provider.startswith("bulk:") and selected_guide:
             continue
         if (config.get("providerId") or "").startswith("bulk:") and config.get("locked"):
@@ -99,15 +100,15 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
             continue
         choices = schedules.mappings(feed)
         primary = config.get("selectedSuggestionId")
-        if primary or config.get("locked") or mode != "automatic":
+        if primary or config.get("locked") or item_mode != "automatic":
             identities = ([primary] if config.get("approved") else []) + config.get("fallbackProviderIds", [])
             explicit = [(site, row) for key in identities for site, row in choices
                         if schedules.identity(site, row.get("site_id"), feed) == key]
-            choices = explicit if config.get("locked") or mode != "automatic" else explicit + [
+            choices = explicit if config.get("locked") or item_mode != "automatic" else explicit + [
                 row for row in choices if row not in explicit]
         for rank, (site, row) in enumerate(choices):
             pending[rank, site].append((feed, row))
-        if feed == engine.AZTECA_DELAYED and not config and mode == "automatic":
+        if feed == engine.AZTECA_DELAYED and not config and item_mode == "automatic":
             for rank, (site, row) in enumerate(schedules.mappings(engine.AZTECA_NATIONAL)):
                 pending[rank, site].append((engine.AZTECA_NATIONAL, row))
     combined = defaultdict(dict)
@@ -597,6 +598,7 @@ def publish(job, deployment, playlist, pairs, start, failures):
     entries = []
     metrics = defaultdict(lambda: defaultdict(int))
     ids = set()
+    required_epg = set(job.get("args", {}).get("requiredEpgItems", []))
     with database() as db:
         channels = {item["itemId"]: ch for ch, item in pairs}
         for item in ordered_items([item for _, item in pairs], playlist.get("folders", [])):
@@ -612,6 +614,8 @@ def publish(job, deployment, playlist, pairs, start, failures):
             ids.add(cid)
             guide, provider, fetched = schedules.selected(
                 db, ch, item, playlist.get("epgMatchingMode", "automatic"), start, schedules.window(start, day_count))
+            if item["itemId"] in required_epg and not guide:
+                raise ValueError("An added feed no longer has usable EPG. Previous release retained.")
             counts = dict(channels=1, mapped=bool(schedules.mappings(ch.get("sourceFeedId") or ch["id"])),
                           covered=bool(guide), current=engine.has_current_programme(guide, start),
                           upcoming=any(slot > start for slot in guide),
@@ -635,7 +639,7 @@ def publish(job, deployment, playlist, pairs, start, failures):
         if current["currentVersion"]:
             previous = db.execute("SELECT health FROM releases WHERE deployment=? AND version=?",
                                   (did, current["currentVersion"])).fetchone()
-            if (previous and (failures or not count["covered"])
+            if (previous and (failures or not count["covered"] or job.get("args", {}).get("preserveGuide"))
                     and count["covered"] < json.loads(previous[0])["coverage"]["covered"]):
                 raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
@@ -703,9 +707,17 @@ def execute(job):
     start = engine.now()
     if kind in {"epg_retrieval", "channel_discovery", "smart_epg_matching"}:
         with database() as db:
-            ids = resolve_ids(db, args)
-            pairs = [(ch, {}) for cid in ids if (ch := channel(db, cid))]
-        errors = refresh_schedules(job, pairs, 3, start)
+            if kind == "epg_retrieval" and args.get("playlistId"):
+                playlist = get(db, "playlist", args["playlistId"])
+                if not playlist:
+                    raise Cancelled
+                pairs = [(ch, item) for item in playlist["items"] if (ch := channel(db, item["channelId"]))]
+                mode = playlist.get("epgMatchingMode", "automatic")
+            else:
+                ids = resolve_ids(db, args)
+                pairs = [(ch, {}) for cid in ids if (ch := channel(db, cid))]
+                mode = "automatic"
+        errors = refresh_schedules(job, pairs, 3, start, mode)
         return "EPG retrieval finished" + (": " + ", ".join(errors) if errors else "")
     if kind == "deployment_refresh":
         with database() as db:

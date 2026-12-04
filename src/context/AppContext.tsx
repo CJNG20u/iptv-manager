@@ -35,6 +35,8 @@ import {
   PlaylistEpgCoverage,
   PlaylistAssignment,
   StreamSource,
+  VerifiedAdditionPreview,
+  VerifiedAdditionResult,
 } from '../types/iptv';
 
 export interface ToastMessage {
@@ -187,6 +189,14 @@ interface AppContextValue {
   }) => Promise<Playlist | null>;
   updatePlaylist: (playlistId: string, updater: (prev: Playlist) => Playlist) => Promise<boolean>;
   addChannelsToPlaylist: (playlistId: string, channelIds: string[], assignment?: PlaylistAssignment) => Promise<number | null>;
+  addVerifiedChannelsToPlaylist: (
+    playlistId: string,
+    channelIds: string[],
+    expectedPreview: VerifiedAdditionPreview,
+    assignment?: PlaylistAssignment,
+  ) => Promise<VerifiedAdditionResult | null>;
+  syncPlaylistEpg: (playlistId: string) => Promise<number>;
+  syncDeploymentEpg: (deploymentId: string) => Promise<number>;
   addCustomChannel: (id: string, name: string, url: string, assignment?: PlaylistAssignment) => Promise<boolean>;
   duplicatePlaylist: (playlistId: string) => Promise<Playlist | null>;
   deletePlaylist: (playlistId: string) => Promise<boolean>;
@@ -484,6 +494,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     return success ? added : null;
   };
+  const addVerifiedChannelsToPlaylist: AppContextValue['addVerifiedChannelsToPlaylist'] = async (
+    id, channelIds, expectedPreview, assignment,
+  ) => {
+    let result: VerifiedAdditionResult | null = null;
+    const success = await mutate(async () => {
+      result = await request<VerifiedAdditionResult>(
+        `/playlists/${encodeURIComponent(id)}/items`, 'POST', {
+          channelIds, verifiedWorkspace: true, expectedPreview, ...assignment,
+        });
+      if (result.channels.length) {
+        setDiscovered(previous => ({
+          ...Object.fromEntries(result!.channels.map(channel => [channel.id, channel])), ...previous,
+        }));
+      }
+      savePlaylist(result.playlist);
+      const added = result.added;
+      pushToast(added ? `Added ${added} verified EPG channel${added === 1 ? '' : 's'} to ${result.playlist.name}`
+        : 'These channels are already in the playlist', added ? 'success' : 'info');
+    });
+    return success ? result : null;
+  };
+  const syncPlaylistEpg: AppContextValue['syncPlaylistEpg'] = async id => {
+    let jobs = 0;
+    const success = await mutate(async () => {
+      const result = await request<{ jobs: BackgroundJob[] }>(
+        `/playlists/${encodeURIComponent(id)}/sync-epg`, 'POST', {});
+      jobs = result.jobs.length;
+      pushToast('EPG synchronization queued', 'info',
+        `${jobs} publishing job${jobs === 1 ? '' : 's'} will refresh the guide while preserving URLs.`);
+    });
+    return success ? jobs : 0;
+  };
+  const syncDeploymentEpg: AppContextValue['syncDeploymentEpg'] = async id => {
+    let jobs = 0;
+    const success = await mutate(async () => {
+      const result = await request<{ jobs: BackgroundJob[] }>(
+        `/deployments/${encodeURIComponent(id)}/sync-epg`, 'POST', {});
+      jobs = result.jobs.length;
+      pushToast('Deployment EPG synchronization queued', 'info',
+        'The published XMLTV guide will refresh while the permanent URLs stay unchanged.');
+    });
+    return success ? jobs : 0;
+  };
   const addCustomChannel: AppContextValue['addCustomChannel'] = (id, name, url, assignment) => mutate(async () => {
     const { playlist, channel } = await request<{ playlist: Playlist; channel: Channel }>(
       `/playlists/${encodeURIComponent(id)}/custom-channel`, 'POST', { name, url, ...assignment });
@@ -666,7 +719,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const result = await request<{ deleted: number }>('/jobs/history', 'DELETE');
       pushToast('Job history cleared', 'success', `${result.deleted} terminal job records removed.`);
     }),
-    createPlaylist, updatePlaylist, addChannelsToPlaylist, addCustomChannel, duplicatePlaylist,
+    createPlaylist, updatePlaylist, addChannelsToPlaylist, addVerifiedChannelsToPlaylist,
+    syncPlaylistEpg, syncDeploymentEpg, addCustomChannel, duplicatePlaylist,
     deletePlaylist: id => mutate(async () => {
       const result = await request<{ deployments: Deployment[] }>(`/playlists/${encodeURIComponent(id)}`, 'DELETE');
       commit(previous => ({ ...previous,

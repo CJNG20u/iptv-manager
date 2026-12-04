@@ -4,14 +4,105 @@ import math
 from typing import NamedTuple
 
 from . import bulk_epg, engine, schedules
-from .store import get
+from .store import channel, collect, get
 
 EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
+VERIFIED_EPG_STATUSES = ("verified", "partial")
 FAILED_STREAMS = ("unavailable", "timeout", "unsupported", "authentication_required")
 
 
 def feed_id(ch):
     return ch.get("sourceFeedId") or ch["id"]
+
+
+def workspace_extra_ids(db):
+    """Channels beyond playlist membership that the Workspace Overview exposes."""
+    ids = {row[0] for row in db.execute("""SELECT id FROM documents WHERE kind='channel'
+        AND (json_extract(body,'$.streamStatus')='verified' OR json_type(body,'$.epgOverride')='object')""")}
+    ids.update(row[0] for row in db.execute("""SELECT result.key FROM documents run,
+        json_each(run.body,'$.results') result WHERE run.kind='discovery'
+        AND (json_extract(result.value,'$.streamVerified')=1 OR json_extract(result.value,'$.epgVerified')=1)"""))
+    return ids
+
+
+def workspace_channel_ids(db):
+    """Every stable channel ID represented by the Workspace Overview state."""
+    ids = {item["channelId"] for playlist in collect(db, "playlist") for item in playlist.get("items", [])
+           if isinstance(item.get("channelId"), str)}
+    ids.update(workspace_extra_ids(db))
+    return ids
+
+
+def _workspace_matches(ch, filters):
+    query = filters.get("q") or ""
+    if query:
+        needle = query.casefold().replace(" ", "")
+        haystack = f"{ch.get('name', '')} {ch.get('id', '')}".casefold().replace(" ", "")
+        if needle not in haystack:
+            return False
+    countries = set(filters.get("countries") or [])
+    if countries and ch.get("countryCode") not in countries:
+        return False
+    category = filters.get("category") or "All"
+    if category != "All" and ch.get("category") != category:
+        return False
+    stream = filters.get("stream_status") or "All"
+    status = ch.get("streamStatus")
+    if stream == "verified":
+        return status == "verified"
+    if stream in {"unavailable", "failed"}:
+        return status in FAILED_STREAMS
+    if stream == "untested":
+        return status == "not_tested"
+    if stream == "unverified":
+        return status != "verified"
+    return True
+
+
+def workspace_epg_matches(db, filters, start=None):
+    """The same current verification used by the Workspace Overview card.
+
+    Only channels that are part of the workspace state are considered, and each
+    feed is assessed against the live schedule cache. Expired schedules therefore
+    drop out and newly verified ones appear without a stored counter.
+    """
+    start = start or engine.now()
+    matches = []
+    for cid in sorted(workspace_channel_ids(db)):
+        ch = channel(db, cid)
+        if not ch or not _workspace_matches(ch, filters):
+            continue
+        assessment = assess_epg(db, ch, start)
+        if assessment.status in VERIFIED_EPG_STATUSES:
+            matches.append((ch, assessment))
+    return matches
+
+
+def workspace_epg_query(db, filters, page=0, limit=50, sort="name_asc", start=None):
+    page = max(0, page)
+    limit = max(1, min(int(limit), 200))
+    matches = workspace_epg_matches(db, filters, start)
+    matches.sort(key=lambda pair: (pair[0].get("name", ""), pair[0]["id"]), reverse=sort == "name_desc")
+    total = len(matches)
+    selected = matches[page * limit:(page + 1) * limit]
+    playlists = collect(db, "playlist")
+    membership = {}
+    for playlist in playlists:
+        for item in playlist.get("items", []):
+            ch = channel(db, item.get("channelId")) if isinstance(item.get("channelId"), str) else None
+            feed = feed_id(ch) if ch else item.get("channelId")
+            membership.setdefault(feed, [])
+            if playlist["id"] not in membership[feed]:
+                membership[feed].append(playlist["id"])
+    start = start or engine.now()
+    channels = []
+    for ch, assessment in selected:
+        value = with_epg(db, ch, start, assessment)
+        value["playlistIds"] = membership.get(feed_id(ch), [])
+        channels.append(value)
+    import math
+    return {"channels": channels, "total": total, "page": page, "pageSize": limit,
+            "pages": math.ceil(total / limit) if limit else 0, "more": (page + 1) * limit < total}
 
 
 def potential_feed_ids():

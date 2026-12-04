@@ -838,6 +838,246 @@ class ApiTests(unittest.TestCase):
                                         ).fetchone()[0], '{"id":"keep"}')
             self.assertEqual(db.execute("SELECT id FROM catalog").fetchone()[0], "Keep.us@East")
 
+    def workspace_channel(self, feed, name=None, country="US", stream_status="verified", epg_override=None):
+        ch = self.add_catalog(catalog_channel(feed, name or feed, channel_country=country, feed_country=country))
+        ch["streamStatus"] = stream_status
+        if epg_override is not None:
+            ch["epgOverride"] = epg_override
+        with store.database() as db:
+            store.put(db, "channel", ch)
+        return ch
+
+    def save_verified_epg(self, feed, title="Verified programme", start=None):
+        key = f"key-{feed}"
+        with store.database() as db:
+            schedules.save(db, "provider", feed, key, document(feed, title, start or engine.now()))
+
+    def mapping_for(self, feed):
+        return ("provider", ET.Element("channel", site_id=f"key-{feed}"))
+
+    def mapped_get(self, path, **kwargs):
+        with patch("backend.schedules.mappings", side_effect=lambda feed: [self.mapping_for(feed)]):
+            return self.client.get(path, **kwargs)
+
+    def mapped_post(self, path, **kwargs):
+        with patch("backend.schedules.mappings", side_effect=lambda feed: [self.mapping_for(feed)]):
+            return self.client.post(path, **kwargs)
+
+    def run_last_job_mapped(self):
+        with patch("backend.jobs.refresh_schedules", return_value=[]), \
+                patch("backend.schedules.mappings", side_effect=lambda feed: [self.mapping_for(feed)]):
+            self.run_last_job()
+
+    def delete_verified_epg(self, feed):
+        with store.database() as db:
+            db.execute("DELETE FROM schedules WHERE id=?",
+                       (schedules.identity("provider", f"key-{feed}", feed),))
+
+    def test_workspace_epg_modal_matches_dashboard_and_all_countries(self):
+        for feed, country in (("US1.us@SD", "US"), ("MX1.mx@SD", "MX"), ("CA1.ca@SD", "CA")):
+            self.workspace_channel(feed, country=country)
+            self.save_verified_epg(feed)
+        self.workspace_channel("NoSchedule.us@SD")
+        outside = self.add_catalog(catalog_channel("Outside.us@SD", "Outside workspace"))
+        self.save_verified_epg(outside["id"])
+
+        state = self.mapped_get("/api/v1/state").json()
+        dashboard = sum(1 for ch in state["channels"] if ch["epgStatus"] in {"verified", "partial"})
+        page = self.mapped_get("/api/v1/workspace/epg-channels").json()
+        self.assertEqual(dashboard, 3)
+        self.assertEqual(page["total"], dashboard)
+        self.assertEqual({ch["id"] for ch in page["channels"]},
+                         {"US1.us@SD", "MX1.mx@SD", "CA1.ca@SD"})
+
+        mexico = self.mapped_get("/api/v1/workspace/epg-channels", params={"countries": "MX"}).json()
+        self.assertEqual([ch["id"] for ch in mexico["channels"]], ["MX1.mx@SD"])
+        ids = self.mapped_get("/api/v1/workspace/epg-channels/ids", params={"countries": "US,CA"}).json()
+        self.assertEqual(ids["total"], 2)
+        self.assertEqual(set(ids["ids"]), {"US1.us@SD", "CA1.ca@SD"})
+
+        # A newly verified feed appears immediately, without a stored count.
+        self.workspace_channel("NL1.nl@SD", country="NL")
+        self.save_verified_epg("NL1.nl@SD")
+        updated = self.mapped_get("/api/v1/workspace/epg-channels").json()
+        updated_state = self.mapped_get("/api/v1/state").json()
+        updated_dashboard = sum(1 for ch in updated_state["channels"]
+                                if ch["epgStatus"] in {"verified", "partial"})
+        self.assertEqual(updated["total"], 4)
+        self.assertEqual(updated["total"], updated_dashboard)
+
+        # An expired schedule drops out of both the metric and the modal.
+        self.delete_verified_epg("US1.us@SD")
+        expired = self.mapped_get("/api/v1/workspace/epg-channels").json()
+        expired_state = self.mapped_get("/api/v1/state").json()
+        expired_dashboard = sum(1 for ch in expired_state["channels"]
+                                if ch["epgStatus"] in {"verified", "partial"})
+        self.assertEqual(expired["total"], 3)
+        self.assertEqual(expired["total"], expired_dashboard)
+        self.assertNotIn("US1.us@SD", {ch["id"] for ch in expired["channels"]})
+
+    def test_workspace_epg_paginates_and_filters_stream_health(self):
+        for index in range(55):
+            feed = f"Page{index:02}.us@SD"
+            self.workspace_channel(feed, stream_status="unavailable" if index == 0 else "verified",
+                                   epg_override={} if index == 0 else None)
+            self.save_verified_epg(feed)
+        first = self.mapped_get("/api/v1/workspace/epg-channels").json()
+        second = self.mapped_get("/api/v1/workspace/epg-channels", params={"page": 1}).json()
+        self.assertEqual(first["total"], 55)
+        self.assertEqual(len(first["channels"]), 50)
+        self.assertTrue(first["more"])
+        self.assertEqual(len(second["channels"]), 5)
+        self.assertFalse(second["more"])
+        self.assertFalse({ch["id"] for ch in first["channels"]} & {ch["id"] for ch in second["channels"]})
+        unavailable = self.mapped_get("/api/v1/workspace/epg-channels",
+                                      params={"stream_status": "unavailable"}).json()
+        self.assertEqual([ch["id"] for ch in unavailable["channels"]], ["Page00.us@SD"])
+        verified = self.mapped_get("/api/v1/workspace/epg-channels",
+                                   params={"stream_status": "verified"}).json()
+        self.assertEqual(verified["total"], 54)
+
+    def test_deployment_sync_epg_queues_once_and_publishes_without_membership_changes(self):
+        playlist = self.client.post("/api/v1/import", json={"name": "Deployment sync", "text":
+            '#EXTM3U\n#EXTINF:-1,Sample\nhttps://example.org/sample\n'}).json()
+        dep = self.client.put("/api/v1/deployments/deployment-sync", json={
+            "playlistId": playlist["id"], "name": "Deployment sync", "slug": "deployment-sync",
+            "autoStreamUpdates": False, "autoEpgUpdates": True,
+            "refreshIntervalHours": 12, "epgDurationDays": 3, "accessTokenEnabled": False,
+        }).json()
+        first = self.client.post(f"/api/v1/deployments/{dep['id']}/sync-epg", json={}).json()["jobs"]
+        second = self.client.post(f"/api/v1/deployments/{dep['id']}/sync-epg", json={}).json()["jobs"]
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["id"], second[0]["id"])
+        self.assertEqual(first[0]["title"], "Sync deployment EPG")
+        self.assertTrue(first[0]["args"]["preserveGuide"])
+        self.run_last_job_mapped()
+        with store.database() as db:
+            saved = store.get(db, "deployment", dep["id"])
+            saved_playlist = store.get(db, "playlist", playlist["id"])
+        self.assertEqual(saved["currentVersion"], 1)
+        self.assertEqual([item["itemId"] for item in saved_playlist["items"]],
+                         [item["itemId"] for item in playlist["items"]])
+        self.assertEqual(saved["accessToken"], dep["accessToken"])
+
+    def test_verified_addition_preview_add_publish_and_sync_preserve_release(self):
+        playlist = self.client.post("/api/v1/import", json={"name": "Target", "text":
+            '#EXTM3U\n#EXTINF:-1,Existing\nhttps://example.org/existing\n'}).json()
+        existing = playlist["items"][0]
+        self.save_verified_epg(existing["channelId"])
+        second = self.workspace_channel("Second.us@SD", "Second")
+        self.save_verified_epg(second["id"])
+        third = self.workspace_channel("Third.us@SD", "Third", stream_status="unavailable")
+        self.save_verified_epg(third["id"])
+        duplicate = self.workspace_channel("SecondAlt.us@SD", "Second alternate")
+        duplicate["sourceFeedId"] = second["id"]
+        with store.database() as db:
+            store.put(db, "channel", duplicate)
+
+        dep = self.client.put("/api/v1/deployments/stable", json={
+            "playlistId": playlist["id"], "name": "Stable", "slug": "stable",
+            "autoStreamUpdates": False, "autoEpgUpdates": True,
+            "refreshIntervalHours": 12, "epgDurationDays": 3, "accessTokenEnabled": True,
+        }).json()
+        self.run_last_job_mapped()
+        token = {"token": dep["accessToken"]}
+        before_url = f"/playlists/stable/playlist.m3u"
+        before = self.client.get(before_url, params=token).text
+
+        path = f"/api/v1/playlists/{playlist['id']}/items"
+        ids = [existing["channelId"], second["id"], duplicate["id"], third["id"]]
+        preview = self.mapped_post(path + "/preview", json={"channelIds": ids}).json()
+        self.assertEqual(preview["selected"], 4)
+        self.assertEqual(preview["existing"], 1)
+        self.assertEqual(preview["repeated"], 1)
+        self.assertEqual(preview["newCount"], 2)
+        self.assertEqual(preview["unavailableNew"], 1)
+        self.assertEqual(preview["finalCount"], 3)
+        self.assertEqual(preview["newIds"], [second["id"], third["id"]])
+
+        stale = self.mapped_post(path, json={
+            "channelIds": ids, "verifiedWorkspace": True,
+            "expectedPreview": {**preview, "newCount": 99},
+        })
+        self.assertEqual(stale.status_code, 409)
+        result = self.mapped_post(path, json={
+            "channelIds": ids, "verifiedWorkspace": True, "expectedPreview": preview,
+        }).json()
+        self.assertEqual(result["added"], 2)
+        self.assertEqual(len(result["playlist"]["items"]), 3)
+        self.assertEqual(result["playlist"]["items"][0]["publishedId"], existing["publishedId"])
+        self.assertTrue(all(item.get("followVerifiedFeedEpg") for item in result["playlist"]["items"][1:]))
+        self.assertEqual(len(result["jobs"]), 1)
+        self.assertTrue(result["jobs"][0]["args"]["preserveGuide"])
+        self.assertEqual(len(result["jobs"][0]["args"]["requiredEpgItems"]), 2)
+
+        self.run_last_job_mapped()
+        published = self.client.get(before_url, params=token)
+        self.assertEqual(published.status_code, 200)
+        self.assertNotEqual(published.text, before)
+        new_ids = [item["publishedId"] for item in result["playlist"]["items"][1:]]
+        for published_id in new_ids:
+            self.assertIn(f'tvg-id="{published_id}"', published.text)
+        guide = self.client.get("/playlists/stable/guide.xml", params=token).content
+        for published_id in new_ids:
+            self.assertIn(f'channel="{published_id}"'.encode(), guide)
+        with store.database() as db:
+            current = store.get(db, "deployment", dep["id"])
+            playlist_now = store.get(db, "playlist", playlist["id"])
+        self.assertEqual(current["currentVersion"], 2)
+        self.assertEqual(current["accessToken"], dep["accessToken"])
+        self.assertEqual([item["itemId"] for item in playlist_now["items"]],
+                         [item["itemId"] for item in result["playlist"]["items"]])
+
+        # Locked item mappings survive EPG synchronization untouched.
+        existing_feed = existing["channelId"]
+        locked = {
+            "selectedSuggestionId": schedules.identity("provider", f"key-{existing_feed}", existing_feed),
+            "providerId": "provider", "providerName": "provider", "providerChannelId": f"key-{existing_feed}",
+            "exactXmltvId": existing_feed, "fallbackProviderIds": [], "locked": True, "approved": True,
+            "removed": False, "matchStatus": "exact_match", "identityConfidence": 100,
+            "scheduleAvailable": True, "lastUpdatedAt": engine.now().isoformat(),
+        }
+        locked_playlist = {
+            **playlist_now,
+            "items": [{**playlist_now["items"][0], "epgOverride": locked}, *playlist_now["items"][1:]],
+            "baseUpdatedAt": playlist_now["updatedAt"],
+        }
+        self.assertEqual(self.client.put(
+            f"/api/v1/playlists/{playlist['id']}", json=locked_playlist).status_code, 200)
+        self.run_last_job_mapped()
+        with store.database() as db:
+            playlist_now = store.get(db, "playlist", playlist["id"])
+            current = store.get(db, "deployment", dep["id"])
+        self.assertEqual(current["currentVersion"], 3)
+        self.assertEqual(playlist_now["items"][0]["epgOverride"], locked)
+
+        # EPG-only synchronization refreshes the release without changing membership.
+        sync = self.client.post(f"/api/v1/playlists/{playlist['id']}/sync-epg", json={}).json()
+        self.assertEqual(len(sync["jobs"]), 1)
+        self.run_last_job_mapped()
+        with store.database() as db:
+            synced = store.get(db, "deployment", dep["id"])
+            synced_playlist = store.get(db, "playlist", playlist["id"])
+        self.assertEqual(synced["currentVersion"], 4)
+        self.assertEqual([item["itemId"] for item in synced_playlist["items"]],
+                         [item["itemId"] for item in playlist_now["items"]])
+        self.assertEqual(synced_playlist["items"][0]["epgOverride"], locked)
+        self.assertEqual(synced["accessToken"], dep["accessToken"])
+        published = self.client.get(before_url, params=token)
+        self.assertEqual(published.status_code, 200)
+
+        # A failed synchronization retains the last-known-good release and URL.
+        self.delete_verified_epg(third["id"])
+        self.client.post(f"/api/v1/playlists/{playlist['id']}/sync-epg", json={})
+        with patch("backend.jobs.refresh_schedules", return_value=[]), \
+                patch("backend.schedules.mappings", side_effect=lambda feed: [self.mapping_for(feed)]):
+            with self.assertRaisesRegex(ValueError, "Previous release retained"):
+                self.run_last_job()
+        with store.database() as db:
+            failed = store.get(db, "deployment", dep["id"])
+        self.assertEqual(failed["currentVersion"], 4)
+        self.assertEqual(self.client.get(before_url, params=token).text, published.text)
+
     def run_last_job(self):
         import json
         with store.database() as db:

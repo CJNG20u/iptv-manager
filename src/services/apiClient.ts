@@ -1,5 +1,6 @@
 import type {
   Channel, EpgMatchingMode, EpgMatchSuggestion, Playlist, PlaylistValidationReport, StreamSource,
+  VerifiedAdditionPreview, WorkspaceEpgPage,
 } from '../types/iptv';
 
 export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -19,7 +20,35 @@ export async function request<T>(path: string, method = 'GET', body?: unknown, s
 
 const id = encodeURIComponent;
 
+export interface WorkspaceEpgFilters {
+  q?: string;
+  countries?: string[];
+  category?: string;
+  streamStatus?: string;
+}
+
+function workspaceEpgQuery(filters: WorkspaceEpgFilters) {
+  return new URLSearchParams({
+    countries: (filters.countries ?? []).join(','),
+    q: filters.q ?? '',
+    category: filters.category ?? 'All',
+    stream_status: filters.streamStatus ?? 'All',
+  });
+}
+
 export const apiClient = {
+  workspaceEpgChannels(filters: WorkspaceEpgFilters, page: number, signal?: AbortSignal) {
+    return request<WorkspaceEpgPage>(
+      `/workspace/epg-channels?${workspaceEpgQuery(filters)}&page=${page}`, 'GET', undefined, signal);
+  },
+  workspaceEpgIds(filters: WorkspaceEpgFilters, signal?: AbortSignal) {
+    return request<{ ids: string[]; total: number }>(
+      `/workspace/epg-channels/ids?${workspaceEpgQuery(filters)}`, 'GET', undefined, signal);
+  },
+  previewVerifiedAdditions(playlistId: string, channelIds: string[], signal?: AbortSignal) {
+    return request<VerifiedAdditionPreview>(
+      `/playlists/${id(playlistId)}/items/preview`, 'POST', { channelIds }, signal);
+  },
   testStream(channel: Channel, streamId = channel.selectedStreamId) {
     return request<Partial<StreamSource>>(
       `/channels/${id(channel.id)}/streams/${id(streamId)}/probe`, 'POST', {});

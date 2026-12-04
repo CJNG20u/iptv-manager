@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  CalendarSearch,
   Check,
   CheckCircle2,
   Copy,
@@ -53,6 +54,7 @@ export const Deployments: React.FC = () => {
     createDeployment,
     updateDeployment,
     refreshDeploymentNow,
+    syncDeploymentEpg,
     togglePauseDeployment,
     restoreDeploymentVersion,
     deleteDeployment,
@@ -370,6 +372,14 @@ export const Deployments: React.FC = () => {
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${refreshJob ? 'animate-spin' : ''}`} />
                       <span>Refresh Now</span>
+                    </button>
+                    <button
+                      onClick={() => void syncDeploymentEpg(dep.id)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830] whitespace-nowrap"
+                      title="Refresh verified EPG schedules and the published XMLTV guide while preserving URLs, tokens and membership"
+                    >
+                      <CalendarSearch className="w-3.5 h-3.5" />
+                      <span>Sync EPG</span>
                     </button>
                     <button
                       onClick={() => openEditDeployment(dep)}

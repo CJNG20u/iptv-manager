@@ -240,6 +240,44 @@ export interface Channel {
   provenance: DataProvenance;
 }
 
+export interface WorkspaceEpgChannel extends Channel {
+  playlistIds: string[];
+}
+
+export interface WorkspaceEpgPage {
+  channels: WorkspaceEpgChannel[];
+  total: number;
+  page: number;
+  pageSize: number;
+  pages: number;
+  more: boolean;
+}
+
+export interface VerifiedAdditionPreview {
+  selected: number;
+  existing: number;
+  repeated: number;
+  newCount: number;
+  newIds: string[];
+  working: number;
+  unavailable: number;
+  untested: number;
+  unverified: number;
+  workingNew: number;
+  unavailableNew: number;
+  untestedNew: number;
+  unverifiedNew: number;
+  finalCount: number;
+  playlistUpdatedAt: string;
+}
+
+export interface VerifiedAdditionResult {
+  playlist: Playlist;
+  added: number;
+  channels: Channel[];
+  jobs: BackgroundJob[];
+}
+
 export type PlaylistOrganization = 'country_category' | 'category' | 'country' | 'folder' | 'ungrouped';
 
 export interface PlaylistAssignment {
