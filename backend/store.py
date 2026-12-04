@@ -64,7 +64,8 @@ CREATE TRIGGER IF NOT EXISTS catalog_countries_insert AFTER INSERT ON catalog BE
     INSERT OR IGNORE INTO catalog_regions(feed_id, region)
         SELECT NEW.id, value FROM json_each(NEW.body, '$.feed.regionCodes') WHERE value IS NOT NULL;
 END;
-CREATE TRIGGER IF NOT EXISTS catalog_countries_update AFTER UPDATE OF feed_countries, body ON catalog BEGIN
+CREATE TRIGGER IF NOT EXISTS catalog_countries_update AFTER UPDATE OF feed_countries, body ON catalog
+WHEN NEW.feed_countries <> OLD.feed_countries OR NEW.body <> OLD.body BEGIN
     DELETE FROM catalog_countries WHERE feed_id = NEW.id;
     DELETE FROM catalog_regions WHERE feed_id = NEW.id;
     INSERT OR IGNORE INTO catalog_countries(feed_id, country)
