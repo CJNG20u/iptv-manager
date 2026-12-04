@@ -88,6 +88,22 @@ Theme screenshots: [Midnight Purple](docs/screenshots/dashboard-midnight.png) ·
 [Light Mode](docs/screenshots/dashboard-light.png) ·
 [Settings](docs/screenshots/settings-midnight.png).
 
+## Installable PWA
+
+IPTV Manager can be installed from a compatible Chromium browser or Android
+Chrome as a standalone app. It uses a root-scoped manifest, 192/512 and maskable
+icons, safe-area spacing, app shortcuts and a versioned service worker.
+
+The service worker caches only the public offline shell, manifest and static
+assets. It never caches `/api/`, `/playlists/`, health checks, media streams,
+requests with authorization headers or Range requests. Updates use a waiting
+worker and an in-app **Update available** prompt.
+
+PWA installation requires HTTPS and a root-scoped origin. See
+[docs/pwa.md](docs/pwa.md) for Caddy requirements, Android/desktop install
+steps and update/offline behavior. Existing internal addresses, M3U/XMLTV URLs,
+tokens and deployments are unchanged.
+
 ## Architecture
 
 FastAPI serves the existing React interface and API on port 8080. A separate worker processes the persistent SQLite job queue. The `iptv-data` volume contains the database, catalog, provider schedules and versioned release artifacts. The `grabber-cache` volume holds the pinned IPTV-org grabber's cache. Both containers restart automatically. The public health check is `/healthz`.
