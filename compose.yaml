@@ -1,35 +1,59 @@
+x-common: &common
+  image: free-iptv-epg-manager:0.1.0
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  pids_limit: 512
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  environment: &environment
+    TZ: ${TZ:-UTC}
+    PRIVATE_SOURCE_HOSTS: ${PRIVATE_SOURCE_HOSTS:-}
+    TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+    TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
+
 services:
   app:
-    image: free-iptv-epg-manager:0.1.0
+    <<: *common
     build: .
     ports:
-      - "8080:8080"
+      - "${APP_PORT:-8080}:8080"
     environment:
+      <<: *environment
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      PRIVATE_SOURCE_HOSTS: ${PRIVATE_SOURCE_HOSTS:-}
+      ADMIN_PASSWORD_FILE: ${ADMIN_PASSWORD_FILE:-}
+      ADMIN_ALLOW_INSECURE_REMOTE: ${ADMIN_ALLOW_INSECURE_REMOTE:-false}
+      RATE_LIMIT_WRITE_PER_MINUTE: ${RATE_LIMIT_WRITE_PER_MINUTE:-600}
+    mem_limit: ${APP_MEMORY_LIMIT:-512m}
     volumes:
       - iptv-data:/data
-    init: true
-    restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/healthz', timeout=3).close()"]
       interval: 30s
       timeout: 5s
+      start_period: 30s
       retries: 3
   worker:
-    image: free-iptv-epg-manager:0.1.0
+    <<: *common
     depends_on:
       app:
         condition: service_healthy
     command: ["python", "-m", "backend.jobs"]
-    environment:
-      PRIVATE_SOURCE_HOSTS: ${PRIVATE_SOURCE_HOSTS:-}
+    mem_limit: ${WORKER_MEMORY_LIMIT:-2g}
     volumes:
       - iptv-data:/data
       - grabber-cache:/opt/epg/temp/data
-    init: true
-    restart: unless-stopped
+    healthcheck:
+      disable: true
+
 volumes:
   iptv-data:
   grabber-cache:
