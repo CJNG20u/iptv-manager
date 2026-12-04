@@ -90,19 +90,3 @@ export function slugify(input: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'my-playlist';
 }
-
-export function buildDeploymentUrls(
-  serverBaseUrl: string,
-  slug: string,
-  tokenEnabled: boolean,
-  token: string
-) {
-  const cleanBase = serverBaseUrl.replace(/\/+$/, '');
-  const qs = tokenEnabled && token ? `?token=${encodeURIComponent(token)}` : '';
-  return {
-    m3u: `${cleanBase}/playlists/${slug}/playlist.m3u${qs}`,
-    xmltv: `${cleanBase}/playlists/${slug}/guide.xml${qs}`,
-    xmltvGz: `${cleanBase}/playlists/${slug}/guide.xml.gz${qs}`,
-    health: `${cleanBase}/playlists/${slug}/health.json${qs}`,
-  };
-}

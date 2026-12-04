@@ -12,6 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Literal
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -25,6 +26,7 @@ from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, discovery_signature,
                    resume_discovery, selected_stream, update)
 from .network import download
 from .playlist import ASSETS, import_m3u, render
+from .playlist_folders import catalog_country_names, ordered_items, validate_organization
 from .probe import probe
 from .store import channel, collect, database, get, initialize, put, timestamp
 
@@ -289,6 +291,10 @@ def save_playlist(pid: str, value: dict):
 
 
 def persist_playlist(db, playlist, existing):
+    try:
+        validate_organization(playlist)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
     pid = playlist["id"]
     previous_items = {i["itemId"]: i for i in existing["items"]} if existing else {}
     published_ids = {i.get("publishedId") for i in previous_items.values()}
@@ -325,7 +331,9 @@ def append_playlist_channels(pid: str, value: dict):
         db.execute("BEGIN IMMEDIATE")
         existing = require(db, "playlist", pid)
         present = {item["channelId"] for item in existing["items"]}
-        additions = [dict(itemId=uuid4().hex, channelId=cid) for cid in dict.fromkeys(ids) if cid not in present]
+        assignment = {"organization": value.get("organization", "country_category"), "folderId": value.get("folderId")}
+        additions = [dict(itemId=uuid4().hex, channelId=cid, **assignment)
+                     for cid in dict.fromkeys(ids) if cid not in present]
         playlist = existing
         added_channels = []
         if additions:
@@ -375,16 +383,11 @@ def custom_channel(pid: str, value: dict):
         pl = require(db, "playlist", pid)
         imported = import_m3u(db, name, f"#EXTM3U\n#EXTINF:-1,{name.strip().replace(chr(10), ' ').replace(chr(13), ' ')}\n{url}".encode())
         item = imported["items"][0]
-        item["order"] = len(pl["items"])
-        pl["items"].append(item)
-        pl["updatedAt"] = timestamp()
-        put(db, "playlist", pl)
+        item.update(organization=value.get("organization", "country_category"), folderId=value.get("folderId"))
+        playlist = {**pl, "items": [*pl["items"], item]}
+        channels = persist_playlist(db, playlist, pl)
         db.execute("DELETE FROM documents WHERE kind='playlist' AND id=?", (imported["id"],))
-        for dep in collect(db, "deployment"):
-            if dep["playlistId"] == pid:
-                enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
-        ch = channel_or_404(db, item["channelId"])
-    return {**item, "playlist": pl, "channel": ch}
+    return {**item, "playlist": playlist, "channel": channels[item["channelId"]]}
 
 
 @app.get(API + "/playlists/{pid}/preview")
@@ -393,7 +396,7 @@ def preview(pid: str):
     with database() as db:
         pl = require(db, "playlist", pid)
         entries = []
-        for item in sorted(pl["items"], key=lambda i: i["order"]):
+        for item in ordered_items(pl["items"], pl.get("folders", [])):
             if item.get("enabled") is False:
                 continue
             ch = channel_or_404(db, item["channelId"])
@@ -403,7 +406,8 @@ def preview(pid: str):
             guide, _, _ = schedules.selected(db, ch, item, pl.get("epgMatchingMode", "automatic"),
                                               start, schedules.window(start, 3))
             entries.append((item, ch, item.get("publishedId") or ch["id"], source, guide))
-    m3u, guide = render(entries, "", pl.get("m3uHeader"))
+        countries = catalog_country_names(db)
+    m3u, guide = render(entries, "", pl.get("m3uHeader"), pl.get("folders", []), countries)
     return {"m3u": m3u, "xmltv": schedules.unpack(guide).decode()}
 
 
@@ -731,11 +735,21 @@ def artifact(slug: str, filename: str, request: Request, token: str = ""):
                              (dep["id"], dep["currentVersion"])).fetchone()
         if not release:
             raise HTTPException(503, "Playlist publication is pending")
+        public_base = (get(db, "settings", "user") or {}).get("serverBaseUrl") if filename == "playlist.m3u" else None
     headers = {"Cache-Control": "private, no-cache", "Referrer-Policy": "no-referrer"}
     if filename == "playlist.m3u":
-        guide = str(request.url_for("artifact", slug=slug, filename="guide.xml"))
-        if dep["accessTokenEnabled"]:
-            guide += f"?token={dep['accessToken']}"
+        route = urlsplit(str(request.url_for("artifact", slug=slug, filename="guide.xml")))
+        base = route
+        if isinstance(public_base, str):
+            try:
+                configured = urlsplit(public_base.strip())
+                if (configured.port != 0 and configured.scheme in {"http", "https"} and configured.hostname
+                        and configured.username is None and configured.password is None):
+                    base = configured
+            except ValueError:
+                pass
+        query = urlencode({"token": dep["accessToken"]}) if dep["accessTokenEnabled"] else ""
+        guide = urlunsplit((base.scheme, base.netloc, route.path, query, ""))
         return Response(release["m3u"].replace("__DEPLOYMENT_GUIDE_URL__", guide, 2),
                         media_type="audio/x-mpegurl", headers=headers)
     if filename == "guide.xml":

@@ -33,7 +33,7 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const channels = Array.from({ length: 30 }, (_, index) => ({
-    id: `feed-${index}@HD`, name: `Channel ${index}`, feed: {}, streams: [], epgProviders: [],
+    id: `feed-${index}@HD`, name: `Channel ${index}`, feed: { countryCode: index === 12 ? 'CA' : 'US', countryName: index === 12 ? 'Canada' : 'USA' }, streams: [], epgProviders: [],
     countryCode: 'US', countryName: 'USA', category: 'News', language: 'English', resolution: '720p',
     scope: 'national', streamStatus: 'verified', epgStatus: 'verified',
   }));
@@ -70,6 +70,13 @@ try {
     if (path.endsWith('/catalog')) return route.fulfill({ json: { channels, total: channels.length, more: false } });
     if (/\/playlists\/target(?:\/items)?$/.test(path)) {
       const payload = route.request().postDataJSON();
+      if (route.request().method() === 'PUT' && payload.folders) {
+        const playlist = { ...payload, updatedAt: new Date(Date.parse(stamp) + (++writeCount) * 1000).toISOString(),
+          items: payload.items.map((entry, order) => ({ ...entry, order })) };
+        delete playlist.baseUpdatedAt;
+        playlists = [playlist, ...playlists.slice(1)];
+        return route.fulfill({ json: playlist });
+      }
       writeCount++;
       await new Promise(resolve => { activeWrite = resolve; });
       if (rejectWrite) return route.fulfill({ status: 503, json: { detail: 'Write temporarily unavailable' } });
@@ -79,7 +86,8 @@ try {
         .filter(id => !ids.has(id));
       const playlist = { ...existing, updatedAt: new Date(Date.parse(stamp) + writeCount * 1000).toISOString(),
         items: [...existing.items, ...additions.map((id, index) =>
-          item(channels.findIndex(channel => channel.id === id), existing.items.length + index))] };
+          ({ ...item(channels.findIndex(channel => channel.id === id), existing.items.length + index),
+            organization: payload.organization ?? 'country_category', folderId: payload.folderId }))] };
       playlists = [playlist, ...playlists.slice(1)];
       return route.fulfill({ json: path.endsWith('/items') ? { playlist, added: additions.length, channels: channels.filter(channel => additions.includes(channel.id)) } : playlist });
     }
@@ -154,8 +162,47 @@ try {
   await page.getByRole('heading', { name: 'Main lineup', exact: true }).waitFor();
   for (const index of [0, 10, 11, 12]) await page.getByText(`Channel ${index}`, { exact: true }).first().waitFor();
   assert.deepEqual(playlists.map(playlist => playlist.items.length), [4, 2, 1]);
+  await page.getByRole('button', { name: 'Canada', exact: true }).waitFor();
+  const folder = name => page.getByRole('button', { name, exact: true });
+  const enterFolderName = async name => {
+    await page.getByRole('textbox', { name: 'Folder name' }).fill(name);
+    await page.getByRole('button', { name: 'Save folder' }).click();
+    await folder(name).waitFor();
+  };
+  await folder('New folder').click();
+  await enterFolderName('Favorites');
+  await page.getByRole('button', { name: 'Create subfolder in Favorites' }).click();
+  await enterFolderName('Weekend');
+  await page.getByRole('button', { name: 'Rename Weekend' }).click();
+  await enterFolderName('Tonight');
+
+  await page.setViewportSize({ width: 430, height: 850 });
+  for (const index of [10, 12]) {
+    await page.getByRole('checkbox', { name: `Select Channel ${index}`, exact: true }).check();
+  }
+  await page.getByRole('button', { name: 'Move to Folder', exact: true }).click();
+  const movement = page.getByRole('dialog', { name: 'Move to Folder' });
+  await movement.getByRole('combobox', { name: 'Organization' }).selectOption({ label: 'Favorites | Tonight' });
+  await movement.getByRole('button', { name: 'Move channels' }).click();
+  await movement.waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const nested = playlists[0].folders.find(entry => entry.name === 'Tonight');
+  assert.equal(playlists[0].items.filter(entry => entry.folderId === nested.id).length, 2);
+  await folder('Favorites').click();
+  assert.equal(await page.getByRole('checkbox', { name: 'Select Channel 12', exact: true }).count(), 0);
+  await folder('Favorites').click();
+  const row = index => page.getByRole('row').filter({ has: page.getByRole('checkbox', { name: `Select Channel ${index}`, exact: true }) });
+  await row(11).dragTo(folder('Tonight'));
+  await expectCondition(() => playlists[0].items.filter(entry => entry.folderId === nested.id).length === 3, 'drag moved channel into folder');
+  await page.reload();
+  await folder('Tonight').waitFor();
+  await page.getByRole('button', { name: 'Delete folder Tonight' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete folder', exact: true }).click();
+  await folder('Tonight').waitFor({ state: 'hidden' });
+  assert.equal(playlists[0].items.filter(entry => entry.folderId === nested.parentId).length, 3);
+  assert.deepEqual(playlists.map(playlist => playlist.items.length), [4, 2, 1]);
   assert.deepEqual(errors, []);
-  console.log('Chromium passed single and bulk playlist adds, delayed stale polling, failed writes, scroll, and reload');
+  console.log('Chromium passed playlist refresh, country grouping, folder creation, renaming, bulk moves, drag-and-drop, reload, and deletion');
 } finally {
   await browser?.close();
   server.close();

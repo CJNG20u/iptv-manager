@@ -7,6 +7,10 @@ import {
   CalendarSearch,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  FolderInput,
+  FolderPlus,
   Code,
   Copy,
   Download,
@@ -33,6 +37,10 @@ import {
   StreamStatusIndicator,
   formatRelativeTime,
 } from '../components/ChannelVisuals';
+import { PlaylistOrganizationSelect } from '../components/PlaylistOrganizationSelect';
+import { usePreference } from '../services/preferences';
+import { DEFAULT_ASSIGNMENT, feedCountry, movePlaylistItems, organizeByCountry, playlistRows,
+  removeFolder, reorderFolder } from '../services/playlistFolders';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useApp } from '../context/AppContext';
 import { apiClient, request } from '../services/apiClient';
@@ -42,7 +50,7 @@ import {
   triggerFileDownload,
 } from '../services/playlistSerializer';
 import { resolvePlaylistItemEpgConfig } from '../services/smartEpgMatcher';
-import { EpgMatchingMode, Playlist, PlaylistItem } from '../types/iptv';
+import { EpgMatchingMode, Playlist, PlaylistAssignment, PlaylistFolder, PlaylistItem } from '../types/iptv';
 
 const ACCENT_SWATCHES = ['#10B981', '#3B82F6', '#F59E0B', '#EC4899', '#8B5CF6', '#14B8A6', '#EF4444'];
 
@@ -50,6 +58,7 @@ export const Playlists: React.FC = () => {
   const {
     channels,
     channelMap,
+    countries,
     programmesByChannel,
     playlists,
     stateReady,
@@ -102,6 +111,13 @@ export const Playlists: React.FC = () => {
     [playlists, selectedPlaylistId]
   );
 
+  const [collapsedGroups, setCollapsedGroups] = usePreference<Record<string, string[]>>('playlist-folders:collapsed', {});
+  const [folderDraft, setFolderDraft] = useState<{ id?: string; name: string; parentId: string | null } | null>(null);
+  const [folderToDelete, setFolderToDelete] = useState<PlaylistFolder | null>(null);
+  const [savingOrganization, setSavingOrganization] = useState(false);
+  const [moveTarget, setMoveTarget] = useState<Set<string> | null>(null);
+  const [moveAssignment, setMoveAssignment] = useState<PlaylistAssignment>({ organization: 'ungrouped' });
+  const [addAssignment, setAddAssignment] = useState(DEFAULT_ASSIGNMENT);
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
@@ -213,6 +229,48 @@ export const Playlists: React.FC = () => {
     return [...activePlaylist.items].sort((a, b) => a.order - b.order);
   }, [activePlaylist]);
 
+  const rows = useMemo(() => activePlaylist ? playlistRows(activePlaylist, channelMap, countries,
+    new Set(collapsedGroups[activePlaylist.id] ?? []), showFlaggedOnly && flaggedItemIds.size ? flaggedItemIds : undefined)
+    : [], [activePlaylist, channelMap, countries, collapsedGroups, showFlaggedOnly, flaggedItemIds]);
+
+  const toggleFolder = (key: string) => {
+    if (!activePlaylist) return;
+    setCollapsedGroups(previous => {
+      const collapsed = new Set(previous[activePlaylist.id] ?? []);
+      if (collapsed.has(key)) collapsed.delete(key);
+      else collapsed.add(key);
+      return { ...previous, [activePlaylist.id]: [...collapsed] };
+    });
+  };
+
+  const saveFolder = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!activePlaylist || !folderDraft?.name.trim() || savingOrganization) return;
+    const folder: PlaylistFolder = { ...folderDraft, id: folderDraft.id ?? (crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), word => word.toString(16).padStart(8, '0')).join('')), name: folderDraft.name.trim() };
+    setSavingOrganization(true);
+    const saved = await updatePlaylist(activePlaylist.id, playlist => {
+      const folders = playlist.folders ?? [];
+      return { ...playlist, folders: folderDraft.id
+        ? folders.map(entry => entry.id === folder.id ? folder : entry)
+        : [...folders, folder] };
+    });
+    setSavingOrganization(false);
+    if (saved) setFolderDraft(null);
+  };
+
+  const deleteFolder = async () => {
+    if (!activePlaylist || !folderToDelete || savingOrganization) return;
+    setSavingOrganization(true);
+    const saved = await updatePlaylist(activePlaylist.id, playlist => removeFolder(playlist, folderToDelete.id));
+    setSavingOrganization(false);
+    if (saved) setFolderToDelete(null);
+  };
+
+  const startMove = (ids: Set<string>) => {
+    setMoveAssignment({ organization: 'ungrouped' });
+    setMoveTarget(ids);
+  };
+
   const activeStats = useMemo(
     () => (activePlaylist ? computePlaylistStats(activePlaylist, channelMap) : null),
     [activePlaylist, channelMap]
@@ -226,24 +284,41 @@ export const Playlists: React.FC = () => {
     }));
   };
 
-  const handleDropOnItem = (targetItemId: string) => {
-    const movedId = draggedItemId;
-    setDraggedItemId(null);
-    if (!movedId || movedId === targetItemId) return;
-    void editItems(items => {
-      const from = items.findIndex(item => item.itemId === movedId);
-      const to = items.findIndex(item => item.itemId === targetItemId);
-      if (from >= 0 && to >= 0) items.splice(to, 0, ...items.splice(from, 1));
-      return items;
-    });
-  };
-
-  const moveItemByOffset = (itemId: string, delta: -1 | 1) => editItems(items => {
+  const moveRelative = (itemId: string, targetId: string) => editItems(items => {
     const from = items.findIndex(item => item.itemId === itemId);
-    const to = from + delta;
-    if (from >= 0 && to >= 0 && to < items.length) items.splice(to, 0, ...items.splice(from, 1));
+    const to = items.findIndex(item => item.itemId === targetId);
+    if (from >= 0 && to >= 0) items.splice(to, 0, ...items.splice(from, 1));
     return items;
   });
+
+  const dropInFolder = (folderId: string, beforeId?: string) => {
+    const id = draggedItemId;
+    setDraggedItemId(null);
+    if (!id || id === beforeId) return;
+    void editItems(items => movePlaylistItems(items, new Set([id]), { organization: 'folder', folderId }, beforeId));
+  };
+
+  const handleDropOnItem = (targetItemId: string, targetGroup: typeof rows[number]['group']) => {
+    const movedId = draggedItemId;
+    const moved = rows.find(row => row.kind === 'item' && row.item.itemId === movedId);
+    if (movedId && moved && movedId !== targetItemId) {
+      if (moved.group.key === targetGroup.key) void moveRelative(movedId, targetItemId);
+      else if (targetGroup.folder) dropInFolder(targetGroup.folder.id, targetItemId);
+      else if (targetGroup.key === JSON.stringify(['', 'ungrouped'])) {
+        void editItems(items => movePlaylistItems(items, new Set([movedId]), { organization: 'ungrouped' }, targetItemId));
+      }
+    }
+    setDraggedItemId(null);
+  };
+
+  const submitMove = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!moveTarget || savingOrganization) return;
+    setSavingOrganization(true);
+    const saved = await editItems(items => movePlaylistItems(items, moveTarget, moveAssignment));
+    setSavingOrganization(false);
+    if (saved) setMoveTarget(null);
+  };
 
   const handleSortBy = async (key: 'country' | 'category' | 'name') => {
     const saved = await editItems(items => items.sort((a, b) => {
@@ -287,7 +362,7 @@ export const Playlists: React.FC = () => {
     const customGroup = bulkGroupInput.trim();
     if (!customGroup) return;
     const saved = await editItems(items => items.map(item =>
-      selectedItemIds.has(item.itemId) ? { ...item, customGroup } : item,
+      selectedItemIds.has(item.itemId) ? { ...item, customGroup, organization: undefined, folderId: null } : item,
     ));
     if (!saved) return;
     setBulkGroupOpen(false);
@@ -300,7 +375,7 @@ export const Playlists: React.FC = () => {
     setEditingItemId(item.itemId);
     setEditItemDraft({
       customName: item.customName ?? ch?.name ?? '',
-      customGroup: item.customGroup ?? ch?.category ?? '',
+      customGroup: item.organization ? '' : item.customGroup ?? '',
       customLogoText: item.customLogoText ?? ch?.logoText ?? '',
       customLogoUrl: item.customLogoUrl ?? '',
       customLogoAccent: item.customLogoAccent ?? ch?.logoAccent ?? '#10B981',
@@ -318,7 +393,9 @@ export const Playlists: React.FC = () => {
         ? {
             ...i,
             customName: editItemDraft.customName.trim() || undefined,
-            customGroup: editItemDraft.customGroup.trim() || undefined,
+            ...(editItemDraft.customGroup.trim() !== (i.organization ? '' : i.customGroup ?? '') && {
+              customGroup: editItemDraft.customGroup.trim() || undefined, organization: undefined, folderId: null,
+            }),
             customLogoText: editItemDraft.customLogoText.trim().slice(0, 5) || undefined,
             customLogoAccent: editItemDraft.customLogoAccent,
             customLogoUrl: editItemDraft.customLogoUrl.trim() || undefined,
@@ -492,7 +569,7 @@ export const Playlists: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => setAddChannelDrawerOpen(true)}
+              onClick={() => { setAddAssignment(DEFAULT_ASSIGNMENT); setAddChannelDrawerOpen(true); }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -720,6 +797,10 @@ export const Playlists: React.FC = () => {
                 <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                   {selectedItemIds.size} selected
                 </span>
+                <button onClick={() => startMove(selectedItemIds)}
+                  className="px-2.5 py-1 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B]">
+                  Move to Folder
+                </button>
                 <button
                   onClick={() => setBulkGroupOpen(true)}
                   className="px-2.5 py-1 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830]"
@@ -737,6 +818,14 @@ export const Playlists: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button onClick={() => setFolderDraft({ name: '', parentId: null })}
+              className="px-2.5 py-1 rounded-md border border-neutral-200 dark:border-[#2D333B]">
+              New folder
+            </button>
+            <button onClick={() => void updatePlaylist(activePlaylist.id, organizeByCountry)}
+              className="px-2.5 py-1 rounded-md border border-neutral-200 dark:border-[#2D333B]">
+              Organize by Country
+            </button>
             <span className="text-neutral-500 dark:text-neutral-400 mr-1">Sort by:</span>
             {(['country', 'category', 'name'] as const).map((key) => (
               <button
@@ -751,7 +840,7 @@ export const Playlists: React.FC = () => {
         </div>
 
         {/* Channel Order Table (Drag-and-Drop enabled) */}
-        {sortedItems.length === 0 ? (
+        {rows.length === 0 ? (
           <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
             <p className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
               This playlist has no channels yet
@@ -761,7 +850,7 @@ export const Playlists: React.FC = () => {
             </p>
             <div className="mt-4 flex items-center justify-center gap-2.5">
               <button
-                onClick={() => setAddChannelDrawerOpen(true)}
+                onClick={() => { setAddAssignment(DEFAULT_ASSIGNMENT); setAddChannelDrawerOpen(true); }}
                 className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
               >
                 + Add Channels Now
@@ -789,10 +878,46 @@ export const Playlists: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-neutral-200 dark:divide-[#242930] text-sm">
-                  {(showFlaggedOnly && flaggedItemIds.size > 0
-                    ? sortedItems.filter((i) => flaggedItemIds.has(i.itemId))
-                    : sortedItems
-                  ).map((item, idx) => {
+                  {rows.map(row => {
+                    if (row.kind === 'group') {
+                      const { group, depth } = row;
+                      const folder = group.folder;
+                      const open = !collapsedGroups[activePlaylist.id]?.includes(group.key);
+                      const siblings = folder ? (activePlaylist.folders ?? []).filter(entry => entry.parentId === folder.parentId) : [];
+                      const position = siblings.findIndex(entry => entry.id === folder?.id);
+                      return (
+                        <tr key={group.key} className="bg-neutral-50 dark:bg-[#1B1F24]"
+                          onDragOver={event => { if (folder) event.preventDefault(); }}
+                          onDrop={event => { if (folder) { event.preventDefault(); dropInFolder(folder.id); } }}>
+                          <td colSpan={6} className="py-2 pr-3" style={{ paddingInlineStart: 16 + Math.min(depth, 12) * 16 }}>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button aria-expanded={open} onClick={() => toggleFolder(group.key)}
+                                className="inline-flex items-center gap-1.5 font-semibold text-sm py-1">
+                                {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                                {group.label}
+                              </button>
+                              {folder && <>
+                                <button aria-label={`Create subfolder in ${folder.name}`} title="New subfolder"
+                                  onClick={() => setFolderDraft({ name: '', parentId: folder.id })}><FolderPlus size={15} /></button>
+                                <button aria-label={`Rename ${folder.name}`} title="Rename folder"
+                                  onClick={() => setFolderDraft(folder)}><Edit3 size={15} /></button>
+                                {([-1, 1] as const).map(offset => (
+                                  <button key={offset} aria-label={`Move folder ${folder.name} ${offset < 0 ? 'up' : 'down'}`}
+                                    disabled={position + offset < 0 || position + offset >= siblings.length}
+                                    className="disabled:opacity-30"
+                                    onClick={() => void updatePlaylist(activePlaylist.id, playlist => ({
+                                      ...playlist, folders: reorderFolder(playlist.folders ?? [], folder.id, offset),
+                                    }))}>{offset < 0 ? <ArrowUp size={15} /> : <ArrowDown size={15} />}</button>
+                                ))}
+                                <button aria-label={`Delete folder ${folder.name}`} title="Delete folder"
+                                  onClick={() => setFolderToDelete(folder)}><Trash2 size={15} /></button>
+                              </>}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    }
+                    const { item, index: idx, group } = row;
                     const ch = channelMap[item.channelId];
                     if (!ch) return null;
                     const isChecked = selectedItemIds.has(item.itemId);
@@ -804,9 +929,13 @@ export const Playlists: React.FC = () => {
                       <tr
                         key={item.itemId}
                         draggable={!isEditing}
-                        onDragStart={() => setDraggedItemId(item.itemId)}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={() => handleDropOnItem(item.itemId)}
+                        onDragStart={event => {
+                          event.dataTransfer.setData('text/plain', item.itemId);
+                          setDraggedItemId(item.itemId);
+                        }}
+                        onDragEnd={() => setDraggedItemId(null)}
+                        onDragOver={event => event.preventDefault()}
+                        onDrop={event => { event.preventDefault(); handleDropOnItem(item.itemId, group); }}
                         className={`transition-colors ${
                           draggedItemId === item.itemId
                             ? 'opacity-40'
@@ -822,6 +951,7 @@ export const Playlists: React.FC = () => {
                             <input
                               type="checkbox"
                               checked={isChecked}
+                              aria-label={`Select ${ch.name}`}
                               onChange={() =>
                                 setSelectedItemIds((prev) => {
                                   const next = new Set(prev);
@@ -933,10 +1063,10 @@ export const Playlists: React.FC = () => {
 
                         <td className="py-3 px-3 align-middle text-xs">
                           <p className="font-medium text-neutral-800 dark:text-neutral-200">
-                            {item.customGroup || ch.category}
+                            {group.label}
                           </p>
                           <p className="text-neutral-500 dark:text-neutral-400">
-                            {ch.countryFlag} {ch.countryName}
+                            {ch.feed?.countryFlag} {feedCountry(ch, countries).name}
                           </p>
                         </td>
 
@@ -1011,7 +1141,7 @@ export const Playlists: React.FC = () => {
                         <td className="py-3 pl-3 pr-4 align-middle text-right">
                           <div className="inline-flex items-center gap-1">
                             <button
-                              onClick={() => moveItemByOffset(item.itemId, -1)}
+                              onClick={() => void moveRelative(item.itemId, group.items[idx - 1].itemId)}
                               disabled={idx === 0}
                               className="p-1.5 rounded text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#232830] disabled:opacity-30"
                               title="Move up"
@@ -1019,12 +1149,17 @@ export const Playlists: React.FC = () => {
                               <ArrowUp className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => moveItemByOffset(item.itemId, 1)}
-                              disabled={idx === sortedItems.length - 1}
+                              onClick={() => void moveRelative(item.itemId, group.items[idx + 1].itemId)}
+                              disabled={idx === group.items.length - 1}
                               className="p-1.5 rounded text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#232830] disabled:opacity-30"
                               title="Move down"
                             >
                               <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button onClick={() => startMove(new Set([item.itemId]))}
+                              className="p-1.5 rounded text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#232830]"
+                              aria-label={`Move ${ch.name} to Folder`} title="Move to Folder">
+                              <FolderInput size={15} />
                             </button>
                             <button
                               onClick={() => openInlineEdit(item)}
@@ -1057,6 +1192,39 @@ export const Playlists: React.FC = () => {
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+
+        {folderDraft && (
+          <div role="dialog" aria-modal="true" aria-label={folderDraft.id ? 'Rename folder' : 'New folder'}
+            className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
+            <form onSubmit={saveFolder} className="w-full max-w-sm space-y-4 rounded-xl bg-white dark:bg-[#171A1D] p-5">
+              <h3 className="font-semibold">{folderDraft.id ? 'Rename folder' : folderDraft.parentId ? 'New subfolder' : 'New folder'}</h3>
+              <input aria-label="Folder name" autoFocus required value={folderDraft.name}
+                onChange={event => setFolderDraft({ ...folderDraft, name: event.target.value })}
+                className="w-full rounded border bg-transparent p-2" />
+              <div className="flex justify-end gap-3 text-sm">
+                <button type="button" disabled={savingOrganization} onClick={() => setFolderDraft(null)}>Cancel</button>
+                <button disabled={savingOrganization} className="rounded bg-emerald-700 px-3 py-1.5 text-white">Save folder</button>
+              </div>
+            </form>
+          </div>
+        )}
+        <ConfirmDialog open={Boolean(folderToDelete)} destructive title={`Delete folder ${folderToDelete?.name ?? ''}?`}
+          description="Channels in this folder and its subfolders will move to the parent folder, or to Ungrouped at the top level."
+          confirmLabel="Delete folder" onConfirm={() => void deleteFolder()}
+          onCancel={() => { if (!savingOrganization) setFolderToDelete(null); }} />
+        {moveTarget && (
+          <div role="dialog" aria-modal="true" aria-label="Move to Folder"
+            className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
+            <form onSubmit={submitMove} className="w-full max-w-sm space-y-4 rounded-xl bg-white dark:bg-[#171A1D] p-5">
+              <h3 className="font-semibold">Move to Folder ({moveTarget.size})</h3>
+              <PlaylistOrganizationSelect value={moveAssignment} onChange={setMoveAssignment} folders={activePlaylist.folders} />
+              <div className="flex justify-end gap-3 text-sm">
+                <button type="button" disabled={savingOrganization} onClick={() => setMoveTarget(null)}>Cancel</button>
+                <button disabled={savingOrganization} className="rounded bg-emerald-700 px-3 py-1.5 text-white">Move channels</button>
+              </div>
+            </form>
           </div>
         )}
 
@@ -1191,13 +1359,16 @@ export const Playlists: React.FC = () => {
                   <X className="w-4 h-4 text-neutral-500" />
                 </button>
               </div>
+              <div className="mt-3">
+                <PlaylistOrganizationSelect value={addAssignment} onChange={setAddAssignment} folders={activePlaylist.folders} />
+              </div>
               <div className="relative mt-3">
                 <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <form className="flex flex-wrap items-end gap-2 pb-3" onSubmit={async event => {
                 event.preventDefault();
                 if (addingCustom) return;
                 setAddingCustom(true);
-                const saved = await addCustomChannel(activePlaylist.id, customName, customStreamUrl);
+                const saved = await addCustomChannel(activePlaylist.id, customName, customStreamUrl, addAssignment);
                 setAddingCustom(false);
                 if (saved) {
                   setCustomName('');
@@ -1239,7 +1410,7 @@ export const Playlists: React.FC = () => {
                       </div>
                       <button
                         disabled={alreadyIn}
-                        onClick={() => void addChannelsToPlaylist(activePlaylist.id, [ch.id])}
+                        onClick={() => void addChannelsToPlaylist(activePlaylist.id, [ch.id], addAssignment)}
                         className={`px-2.5 py-1 text-xs font-medium rounded-md shrink-0 ${
                           alreadyIn
                             ? 'bg-neutral-100 dark:bg-[#232830] text-neutral-500'

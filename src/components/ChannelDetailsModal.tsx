@@ -1,3 +1,5 @@
+import { PlaylistOrganizationSelect } from './PlaylistOrganizationSelect';
+import { DEFAULT_ASSIGNMENT, assignmentForPlaylist, playlistPickerFolders } from '../services/playlistFolders';
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -57,6 +59,7 @@ export const ChannelDetailsModal: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<'idle' | 'playing_test' | 'unsupported'>('idle');
   const [muted, setMuted] = useState(true);
+  const [assignment, setAssignment] = useState(DEFAULT_ASSIGNMENT);
   const [addingToPlaylist, setAddingToPlaylist] = useState(false);
   const [playlistPickerOpen, setPlaylistPickerOpen] = useState(false);
 
@@ -245,20 +248,28 @@ export const ChannelDetailsModal: React.FC = () => {
 
             <div className="relative">
               <button
-                onClick={() => setPlaylistPickerOpen((o) => !o)}
+                onClick={() => {
+                  if (!playlistPickerOpen) setAssignment(DEFAULT_ASSIGNMENT);
+                  setPlaylistPickerOpen(!playlistPickerOpen);
+                }}
                 className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap"
               >
                 + Add to Playlist
               </button>
               {playlistPickerOpen && (
                 <div className="absolute right-0 mt-1.5 z-30 w-56 rounded-xl bg-white dark:bg-[#191D21] border border-neutral-200 dark:border-[#2D333B] shadow-xl p-1.5">
-                  {playlists.map((pl) => (
+                  <PlaylistOrganizationSelect value={assignment} onChange={setAssignment}
+                    folders={playlistPickerFolders(playlists)} disabled={addingToPlaylist} />
+                  {playlists.map((pl) => {
+                    const destination = assignmentForPlaylist(assignment, pl.id);
+                    return (
                     <button
                       key={pl.id}
-                      disabled={addingToPlaylist}
+                      disabled={addingToPlaylist || !destination}
                       onClick={async () => {
+                        if (!destination) return;
                         setAddingToPlaylist(true);
-                        const added = await addChannelsToPlaylist(pl.id, [channel.id]);
+                        const added = await addChannelsToPlaylist(pl.id, [channel.id], destination);
                         setAddingToPlaylist(false);
                         if (added !== null) setPlaylistPickerOpen(false);
                       }}
@@ -267,7 +278,8 @@ export const ChannelDetailsModal: React.FC = () => {
                       <span className="truncate">{pl.name}</span>
                       <span className="font-mono text-neutral-400 ml-2">{pl.items.length}</span>
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

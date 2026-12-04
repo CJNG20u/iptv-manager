@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from . import cancellation, catalog, discovery, engine, schedules
 from .cancellation import JobCancelled as Cancelled
+from .playlist_folders import catalog_country_names, ordered_items
 from .playlist import render
 from .probe import probe
 from .store import channel, collect, database, get, initialize, put, timestamp
@@ -589,7 +590,9 @@ def publish(job, deployment, playlist, pairs, start, failures):
     metrics = defaultdict(lambda: defaultdict(int))
     ids = set()
     with database() as db:
-        for ch, item in sorted(pairs, key=lambda pair: pair[1]["order"]):
+        channels = {item["itemId"]: ch for ch, item in pairs}
+        for item in ordered_items([item for _, item in pairs], playlist.get("folders", [])):
+            ch = channels[item["itemId"]]
             if item.get("enabled") is False:
                 continue
             source = selected_stream(ch, item)
@@ -626,7 +629,8 @@ def publish(job, deployment, playlist, pairs, start, failures):
                                   (did, current["currentVersion"])).fetchone()
             if previous and failures and count["covered"] < json.loads(previous[0])["coverage"]["covered"]:
                 raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
-        m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"))
+        m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
+                            playlist.get("folders", []), catalog_country_names(db))
         health = dict(coverage=dict(count), byCountry={k: dict(v) for k, v in metrics.items() if k != "total"},
                       providerFailures=failures, measuredAt=start.isoformat(), compressedGuideBytes=len(guide))
         percentage = round(100 * count["covered"] / max(1, count["channels"]))

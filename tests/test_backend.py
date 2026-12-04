@@ -250,6 +250,91 @@ class ApiTests(unittest.TestCase):
         visible = {p["id"]: p for p in TestClient().get("/api/v1/state").json()["playlists"]}
         self.assertEqual(visible, {target["id"]: result["playlist"], other["id"]: other})
 
+    def test_playlist_folders_export_and_publish_without_changing_feed_identity(self):
+        pl = self.client.post("/api/v1/import", json={"name": "Folders", "text":
+            '#EXTM3U\n#EXTINF:-1 tvg-id="original" group-title="Legacy category",Original\n'
+            'https://example.org/original\n'}).json()
+        original = pl["items"][0]
+        path = f"/api/v1/playlists/{pl['id']}"
+        feeds = [
+            self.add_catalog(catalog_channel("CA.us@SD", "Canada feed", feed_country="CA")),
+            self.add_catalog(catalog_channel("MX.us@SD", "Mexico feed", feed_country="MX")),
+            self.add_catalog(catalog_channel("US.us@SD", "USA feed", feed_country="US")),
+            self.add_catalog(catalog_channel("Solo.mx@SD", "Country only", feed_country="MX")),
+            self.add_catalog(catalog_channel("Plain.mx@SD", "Ungrouped", feed_country="MX")),
+        ]
+        with store.database() as db:
+            store.put(db, "settings", {"countries": [{"code": "CA", "name": "Canada"}]}, "catalog")
+        for indices, organization in (([0, 1], None), ([2], "category"), ([3], "country"), ([4], "ungrouped")):
+            body = {"channelIds": [feeds[index]["id"] for index in indices]}
+            if organization:
+                body["organization"] = organization
+            result = self.client.post(path + "/items", json=body)
+            self.assertEqual(result.status_code, 200)
+            pl = result.json()["playlist"]
+        item = pl["items"][1]
+        xml = document("canada-guide", "Folder move preserves this programme", engine.now())
+        candidate = self.client.post(f"/api/v1/epg/custom/{item['channelId']}", json={
+            "file": base64.b64encode(xml).decode(), "xmltvId": "canada-guide",
+        }).json()
+        item["epgOverride"] = {"customXmltvUrl": candidate["customXmltvUrl"], "exactXmltvId": "canada-guide",
+                               "approved": True, "locked": True}
+        pl = self.client.put(path, json={**pl, "baseUpdatedAt": pl["updatedAt"]}).json()
+        preview = self.client.get(path + "/preview").json()
+        self.assertIn("Folder move preserves this programme", preview["xmltv"])
+        for group in ("Legacy category", "Canada | General", "Mexico | General", "General", "Mexico"):
+            self.assertIn(f'group-title="{group}"', preview["m3u"])
+        self.assertNotIn("group-title", next(line for line in preview["m3u"].splitlines()
+                                             if line.endswith(",Ungrouped")))
+        self.assertEqual(self.client.post(path + "/items", json={
+            "channelIds": ["missing"], "organization": "folder", "folderId": "unknown",
+        }).status_code, 422)
+        folders = [{"id": "favorites", "name": "Favorites", "parentId": None},
+                   {"id": "night", "name": "Night", "parentId": "favorites"},
+                   {"id": "first", "name": "First", "parentId": None}]
+        saved = self.client.put(path, json={**pl, "baseUpdatedAt": pl["updatedAt"], "folders": folders,
+            "items": [original, {**pl["items"][1], "organization": "folder", "folderId": "night"},
+                      {**pl["items"][2], "organization": "folder", "folderId": "first"}, *pl["items"][3:]]})
+        self.assertEqual(saved.status_code, 200)
+        pl = saved.json()
+        self.assertEqual(TestClient().get("/api/v1/state").json()["playlists"][0]["folders"], folders)
+        for invalid in ([{**folders[0], "parentId": "night"}, *folders[1:]],
+                        [*folders, {"id": "duplicate", "name": " FAvorites ", "parentId": None}]):
+            self.assertEqual(self.client.put(path, json={**pl, "folders": invalid,
+                                                       "baseUpdatedAt": pl["updatedAt"]}).status_code, 422)
+        moved = self.client.get(path + "/preview").json()
+        self.assertIn('group-title="Favorites | Night"', moved["m3u"])
+        self.assertIn('group-title="First"', moved["m3u"])
+        self.assertEqual(pl["items"][1]["epgOverride"], item["epgOverride"])
+        self.assertIn(f'channel="{item["publishedId"]}"', moved["xmltv"])
+        self.assertIn("Folder move preserves this programme", moved["xmltv"])
+        self.assertIn('tvg-id="original"', moved["m3u"])
+        self.assertEqual({node.get("id") for node in ET.fromstring(moved["xmltv"]).findall("channel")},
+                         {node.get("id") for node in ET.fromstring(preview["xmltv"]).findall("channel")})
+        dep = self.client.put("/api/v1/deployments/folders", json={
+            "playlistId": pl["id"], "name": "Folders", "slug": "folders", "refreshIntervalHours": 12,
+            "epgDurationDays": 3, "autoEpgUpdates": False, "autoStreamUpdates": False, "accessTokenEnabled": True,
+        }).json()
+        with patch.object(jobs, "refresh_schedules", return_value=[]):
+            self.run_last_job()
+            reordered = self.client.put(path, json={**pl, "folders": [folders[2], *folders[:2]],
+                                                   "baseUpdatedAt": pl["updatedAt"]})
+            self.assertEqual(reordered.status_code, 200)
+            self.run_last_job()
+        token = {"token": dep["accessToken"]}
+        root = "/playlists/folders/"
+        m3u = self.client.get(root + "playlist.m3u", params=token).text
+        self.assertLess(m3u.index('group-title="First"'), m3u.index('group-title="Favorites | Night"'))
+        self.assertIn(f'http://testserver{root}guide.xml?token={dep["accessToken"]}', m3u)
+        guide = self.client.get(root + "guide.xml", params=token).content
+        self.assertEqual(gzip.decompress(self.client.get(root + "guide.xml.gz", params=token).content), guide)
+        self.assertIn(b"Folder move preserves this programme", guide)
+        self.assertEqual(self.client.get(root + "health.json", params=token).status_code, 200)
+        self.assertEqual(self.client.get("/folders/playlist.m3u", params=token).status_code, 404)
+        self.client.put("/api/v1/settings", json={"serverBaseUrl": "https://public.example/old/path"})
+        public = self.client.get(root + "playlist.m3u", params=token).text
+        self.assertIn(f'https://public.example{root}guide.xml?token={dep["accessToken"]}', public)
+
     def test_starter_and_import_metadata(self):
         starter = self.client.post("/api/v1/import", json={"starter": True}).json()
         self.assertEqual(starter["name"], "XLab USA & Mexico")

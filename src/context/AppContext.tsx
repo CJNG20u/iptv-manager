@@ -32,6 +32,7 @@ import {
   PageId,
   Playlist,
   PlaylistItem,
+  PlaylistAssignment,
   StreamSource,
 } from '../types/iptv';
 
@@ -157,10 +158,12 @@ interface AppContextValue {
     iconName?: Playlist['iconName'];
     channelIds?: string[];
     items?: PlaylistItem[];
+    folders?: Playlist['folders'];
+    assignment?: PlaylistAssignment;
   }) => Promise<Playlist | null>;
   updatePlaylist: (playlistId: string, updater: (prev: Playlist) => Playlist) => Promise<boolean>;
-  addChannelsToPlaylist: (playlistId: string, channelIds: string[]) => Promise<number | null>;
-  addCustomChannel: (id: string, name: string, url: string) => Promise<boolean>;
+  addChannelsToPlaylist: (playlistId: string, channelIds: string[], assignment?: PlaylistAssignment) => Promise<number | null>;
+  addCustomChannel: (id: string, name: string, url: string, assignment?: PlaylistAssignment) => Promise<boolean>;
   duplicatePlaylist: (playlistId: string) => Promise<Playlist | null>;
   deletePlaylist: (playlistId: string) => Promise<boolean>;
 
@@ -395,7 +398,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
   const makeId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4)),
     value => value.toString(16).padStart(8, '0')).join('');
-  const newItem = (channelId: string, order: number) => ({ itemId: makeId(), channelId, order });
+
   function savePlaylist(playlist: Playlist) {
     commit(previous => {
       const playlists = upsert(previous.playlists, playlist);
@@ -408,7 +411,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id, name: data.name.trim(), description: data.description, slug: slugify(data.slug || data.name),
       coverAccent: data.coverAccent || '#6366f1', iconName: data.iconName || 'tv',
       epgMatchingMode: settings.epgMatchingMode,
-      items: data.items ?? [...new Set(data.channelIds ?? [])].map(newItem), createdAt: time(), updatedAt: time(),
+      items: data.items ?? [...new Set(data.channelIds ?? [])].map((channelId, order) => ({
+        itemId: makeId(), channelId, order, ...(data.assignment ?? { organization: 'country_category' }),
+      })),
+      folders: data.folders, createdAt: time(), updatedAt: time(),
       provenance: 'verified_backend',
     };
     try {
@@ -430,11 +436,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     savePlaylist(saved);
   });
-  const addChannelsToPlaylist: AppContextValue['addChannelsToPlaylist'] = async (id, channelIds) => {
+  const addChannelsToPlaylist: AppContextValue['addChannelsToPlaylist'] = async (id, channelIds, assignment) => {
     let added = 0;
     const success = await mutate(async () => {
       const result = await request<{ playlist: Playlist; added: number; channels: Channel[] }>(
-        `/playlists/${encodeURIComponent(id)}/items`, 'POST', { channelIds: [...new Set(channelIds)] });
+        `/playlists/${encodeURIComponent(id)}/items`, 'POST', { channelIds: [...new Set(channelIds)], ...assignment });
       if (result.channels.length) {
         setDiscovered(previous => ({ ...Object.fromEntries(result.channels.map(channel => [channel.id, channel])), ...previous }));
       }
@@ -445,9 +451,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     return success ? added : null;
   };
-  const addCustomChannel: AppContextValue['addCustomChannel'] = (id, name, url) => mutate(async () => {
+  const addCustomChannel: AppContextValue['addCustomChannel'] = (id, name, url, assignment) => mutate(async () => {
     const { playlist, channel } = await request<{ playlist: Playlist; channel: Channel }>(
-      `/playlists/${encodeURIComponent(id)}/custom-channel`, 'POST', { name, url });
+      `/playlists/${encodeURIComponent(id)}/custom-channel`, 'POST', { name, url, ...assignment });
     rememberChannels([channel]);
     savePlaylist(playlist);
     pushToast('Custom channel added', 'success');

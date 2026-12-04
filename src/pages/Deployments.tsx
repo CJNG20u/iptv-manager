@@ -1,3 +1,4 @@
+import { buildDeploymentUrls } from '../services/deploymentUrls';
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
@@ -26,7 +27,6 @@ import { useApp } from '../context/AppContext';
 import { copyText } from '../services/clipboard';
 import { apiClient } from '../services/apiClient';
 import {
-  buildDeploymentUrls,
   computePlaylistStats,
   slugify,
   triggerFileDownload,
@@ -625,7 +625,7 @@ export const Deployments: React.FC = () => {
                   </div>
 
                   <div className="p-3 rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#272C33] text-xs font-mono text-neutral-600 dark:text-neutral-300 break-all">
-                    {settings.serverBaseUrl}/playlists/{depSlug || 'my-playlist'}/playlist.m3u
+                    {buildDeploymentUrls(settings.serverBaseUrl, depSlug || 'my-playlist', accessTokenEnabled, accessToken).m3u}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

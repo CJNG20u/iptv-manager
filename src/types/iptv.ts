@@ -239,6 +239,19 @@ export interface Channel {
   provenance: DataProvenance;
 }
 
+export type PlaylistOrganization = 'country_category' | 'category' | 'country' | 'folder' | 'ungrouped';
+
+export interface PlaylistAssignment {
+  organization: PlaylistOrganization;
+  folderId?: string;
+}
+
+export interface PlaylistFolder {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
 export interface PlaylistItem {
   enabled?: boolean;
   customLogoUrl?: string;
@@ -249,6 +262,8 @@ export interface PlaylistItem {
   order: number;
   customName?: string;
   customGroup?: string;
+  organization?: PlaylistOrganization;
+  folderId?: string | null;
   customLogoText?: string;
   customLogoAccent?: string;
   preferredStreamId?: string;
@@ -266,6 +281,7 @@ export interface Playlist {
   iconName: 'tv' | 'globe' | 'film' | 'trophy' | 'newspaper' | 'sparkles' | 'layers';
   epgMatchingMode?: EpgMatchingMode;
   items: PlaylistItem[];
+  folders?: PlaylistFolder[];
   createdAt: string;
   updatedAt: string;
   provenance: DataProvenance;

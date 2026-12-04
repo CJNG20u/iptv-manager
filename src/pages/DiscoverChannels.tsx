@@ -1,3 +1,5 @@
+import { PlaylistOrganizationSelect } from '../components/PlaylistOrganizationSelect';
+import { DEFAULT_ASSIGNMENT, assignmentForPlaylist, playlistPickerFolders } from '../services/playlistFolders';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarSearch,
@@ -100,6 +102,7 @@ export const DiscoverChannels: React.FC = () => {
   // Add to playlist / Create playlist modals
   const [addModalChannelIds, setAddModalChannelIds] = useState<string[] | null>(null);
   const [createModalChannelIds, setCreateModalChannelIds] = useState<string[] | null>(null);
+  const [assignment, setAssignment] = useState(DEFAULT_ASSIGNMENT);
   const [savingPlaylist, setSavingPlaylist] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [newPlaylistDesc, setNewPlaylistDesc] = useState('');
@@ -406,6 +409,11 @@ export const DiscoverChannels: React.FC = () => {
     setFindingEpgId(null);
   };
 
+  const openAddToPlaylist = useCallback((ids: string[]) => {
+    setAssignment(DEFAULT_ASSIGNMENT);
+    setAddModalChannelIds(ids);
+  }, []);
+
   const handleCreatePlaylistSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingPlaylist || !createModalChannelIds || !newPlaylistName.trim()) return;
@@ -416,6 +424,7 @@ export const DiscoverChannels: React.FC = () => {
         newPlaylistDesc.trim() ||
         `Created from Discover Channels (${createModalChannelIds.length} channels).`,
       channelIds: createModalChannelIds,
+      assignment,
     });
     setSavingPlaylist(false);
     if (!pl) return;
@@ -535,7 +544,7 @@ export const DiscoverChannels: React.FC = () => {
         jobs={jobs}
         onLoaded={setLoadedRun}
         onSelectAll={selectDiscoveryResults}
-        onAddToPlaylist={setAddModalChannelIds}
+        onAddToPlaylist={openAddToPlaylist}
       />
 
       {/* Filter Panel */}
@@ -1161,7 +1170,7 @@ export const DiscoverChannels: React.FC = () => {
                             />
                           </button>
                           <button
-                            onClick={() => setAddModalChannelIds([ch.id])}
+                            onClick={() => openAddToPlaylist([ch.id])}
                             className="p-1.5 rounded-lg text-neutral-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-neutral-100 dark:hover:bg-[#232830]"
                             title="Add to playlist"
                             aria-label={`Add ${ch.name} to playlist`}
@@ -1337,7 +1346,7 @@ export const DiscoverChannels: React.FC = () => {
                       Match EPG
                     </button>
                     <button
-                      onClick={() => setAddModalChannelIds([ch.id])}
+                      onClick={() => openAddToPlaylist([ch.id])}
                       className="px-2.5 py-1 text-xs font-medium rounded-md bg-emerald-600/12 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/20 whitespace-nowrap"
                     >
                       + Playlist
@@ -1391,7 +1400,7 @@ export const DiscoverChannels: React.FC = () => {
               Find EPG
             </button>
             <button
-              onClick={() => setAddModalChannelIds(selectedArray)}
+              onClick={() => openAddToPlaylist(selectedArray)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-white/12 hover:bg-white/20 text-white transition-colors whitespace-nowrap"
             >
               <ListPlus className="w-3.5 h-3.5" />
@@ -1399,6 +1408,7 @@ export const DiscoverChannels: React.FC = () => {
             </button>
             <button
               onClick={() => {
+                setAssignment(DEFAULT_ASSIGNMENT);
                 setCreateModalChannelIds(selectedArray);
                 setNewPlaylistName('');
                 setNewPlaylistDesc('');
@@ -1438,14 +1448,21 @@ export const DiscoverChannels: React.FC = () => {
               </button>
             </div>
 
+            <div className="mt-4">
+              <PlaylistOrganizationSelect value={assignment} onChange={setAssignment}
+                folders={playlistPickerFolders(playlists)} disabled={savingPlaylist} />
+            </div>
             <div className="mt-4 space-y-2 max-h-64 overflow-y-auto">
-              {playlists.map((pl) => (
+              {playlists.map((pl) => {
+                const destination = assignmentForPlaylist(assignment, pl.id);
+                return (
                 <button
                   key={pl.id}
-                  disabled={savingPlaylist}
+                  disabled={savingPlaylist || !destination}
                   onClick={async () => {
+                    if (!destination) return;
                     setSavingPlaylist(true);
-                    const added = await addChannelsToPlaylist(pl.id, addModalChannelIds);
+                    const added = await addChannelsToPlaylist(pl.id, addModalChannelIds, destination);
                     setSavingPlaylist(false);
                     if (added !== null) setAddModalChannelIds(null);
                   }}
@@ -1461,7 +1478,8 @@ export const DiscoverChannels: React.FC = () => {
                   </div>
                   <Plus className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 </button>
-              ))}
+                );
+              })}
               {playlists.length === 0 && (
                 <p className="text-xs text-neutral-500 py-4 text-center">
                   {stateReady ? 'No playlists exist yet. Create one below.' : 'Loading playlists…'}
@@ -1475,6 +1493,7 @@ export const DiscoverChannels: React.FC = () => {
                   if (savingPlaylist) return;
                   const ids = addModalChannelIds;
                   setAddModalChannelIds(null);
+                  if (assignment.organization === 'folder') setAssignment(DEFAULT_ASSIGNMENT);
                   setCreateModalChannelIds(ids);
                 }}
                 className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
@@ -1538,6 +1557,8 @@ export const DiscoverChannels: React.FC = () => {
                 autoFocus
               />
             </div>
+            <PlaylistOrganizationSelect value={assignment} onChange={setAssignment} disabled={savingPlaylist} />
+
 
             <div>
               <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
