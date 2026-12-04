@@ -129,6 +129,7 @@ def activity():
 def state(include_activity: bool = True):
     start = engine.now()
     with database() as db:
+        db.execute("BEGIN")
         playlists = collect(db, "playlist")
         channels = {}
         programme_map = {}
@@ -280,40 +281,75 @@ def save_playlist(pid: str, value: dict):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         existing = get(db, "playlist", pid)
-        if existing and value.get("baseUpdatedAt") != existing["updatedAt"]:
+        if value.get("baseUpdatedAt") != (existing["updatedAt"] if existing else None):
             raise HTTPException(409, "Playlist changed on another device. Reload and retry.")
         value.pop("baseUpdatedAt", None)
-        previous_items = {i["itemId"]: i for i in existing["items"]} if existing else {}
-        published_ids = {i.get("publishedId") for i in previous_items.values()}
-        used_item_ids = set()
-        for index, item in enumerate(items):
-            if item["itemId"] in used_item_ids:
-                raise HTTPException(422, "Duplicate playlist item ID")
-            used_item_ids.add(item["itemId"])
-            ch = channel_or_404(db, item["channelId"])
-            old_item = previous_items.get(item["itemId"], {})
-            published = old_item.get("publishedId")
-            if not published:
-                feed = ch.get("sourceFeedId") or ch["id"]
-                published = feed if feed not in published_ids else f"{feed}~{uuid4().hex}"
-            item.update(publishedId=published, order=index)
-            published_ids.add(published)
-        value.update(updatedAt=timestamp(), provenance="verified_backend")
-        put(db, "playlist", value)
-        for dep in collect(db, "deployment"):
-            if dep["playlistId"] == pid:
-                enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
+        persist_playlist(db, value, existing)
     return value
+
+
+def persist_playlist(db, playlist, existing):
+    pid = playlist["id"]
+    previous_items = {i["itemId"]: i for i in existing["items"]} if existing else {}
+    published_ids = {i.get("publishedId") for i in previous_items.values()}
+    used_item_ids = set()
+    channels = {}
+    for index, item in enumerate(playlist["items"]):
+        if item["itemId"] in used_item_ids:
+            raise HTTPException(422, "Duplicate playlist item ID")
+        used_item_ids.add(item["itemId"])
+        cid = item["channelId"]
+        if cid not in channels:
+            channels[cid] = channel_or_404(db, cid)
+        ch = channels[cid]
+        published = previous_items.get(item["itemId"], {}).get("publishedId")
+        if not published:
+            feed = ch.get("sourceFeedId") or ch["id"]
+            published = feed if feed not in published_ids else f"{feed}~{uuid4().hex}"
+        item.update(publishedId=published, order=index)
+        published_ids.add(published)
+    playlist.update(updatedAt=timestamp(), provenance="verified_backend")
+    put(db, "playlist", playlist)
+    for dep in collect(db, "deployment"):
+        if dep["playlistId"] == pid:
+            enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
+    return channels
+
+
+@app.post(API + "/playlists/{pid}/items")
+def append_playlist_channels(pid: str, value: dict):
+    ids = value.get("channelIds")
+    if not isinstance(ids, list) or len(ids) > 10000 or any(not isinstance(cid, str) for cid in ids):
+        raise HTTPException(422, "Provide up to 10000 feed IDs")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = require(db, "playlist", pid)
+        present = {item["channelId"] for item in existing["items"]}
+        additions = [dict(itemId=uuid4().hex, channelId=cid) for cid in dict.fromkeys(ids) if cid not in present]
+        playlist = existing
+        added_channels = []
+        if additions:
+            items = [*existing["items"], *additions]
+            if len(items) > 10000:
+                raise HTTPException(422, "Invalid playlist items")
+            playlist = {**existing, "items": items}
+            channels = persist_playlist(db, playlist, existing)
+            added_channels = [channels[item["channelId"]] for item in additions]
+    return {"playlist": playlist, "added": len(additions), "channels": added_channels}
 
 
 @app.delete(API + "/playlists/{pid}")
 def remove_playlist(pid: str):
+    paused = []
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         for dep in collect(db, "deployment"):
-            if dep["playlistId"] == pid:
-                delete_deployment(db, dep["id"])
+            if dep["playlistId"] == pid and dep["status"] != "paused":
+                dep.update(status="paused", updatedAt=timestamp())
+                put(db, "deployment", dep)
+                paused.append(dep)
         db.execute("DELETE FROM documents WHERE kind='playlist' AND id=?", (pid,))
-    return {}
+    return {"deployments": paused}
 
 
 @app.post(API + "/import")
@@ -335,6 +371,7 @@ def custom_channel(pid: str, value: dict):
     if not isinstance(name, str) or not name.strip() or not isinstance(url, str):
         raise HTTPException(422, "Provide a channel name and stream URL")
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         pl = require(db, "playlist", pid)
         imported = import_m3u(db, name, f"#EXTM3U\n#EXTINF:-1,{name.strip().replace(chr(10), ' ').replace(chr(13), ' ')}\n{url}".encode())
         item = imported["items"][0]
@@ -346,7 +383,8 @@ def custom_channel(pid: str, value: dict):
         for dep in collect(db, "deployment"):
             if dep["playlistId"] == pid:
                 enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
-    return item
+        ch = channel_or_404(db, item["channelId"])
+    return {**item, "playlist": pl, "channel": ch}
 
 
 @app.get(API + "/playlists/{pid}/preview")
@@ -415,6 +453,7 @@ def custom_epg(cid: str, value: dict):
 @app.put(API + "/channels/{cid}")
 def save_channel(cid: str, value: dict):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         ch = channel_or_404(db, cid)
         allowed = {"selectedStreamId", "epgOverride"}
         if "selectedStreamId" in value:
@@ -623,6 +662,8 @@ def save_deployment(did: str, value: dict):
             edits = {"name", "autoStreamUpdates", "autoEpgUpdates", "refreshIntervalHours",
                      "epgDurationDays", "accessTokenEnabled", "status"}
             dep = {**old, **{k:v for k,v in value.items() if k in edits}}
+            if not get(db, "playlist", dep["playlistId"]) and dep["status"] != "paused":
+                raise HTTPException(409, "The source playlist was deleted")
         else:
             require(db, "playlist", value.get("playlistId"))
             slug = value.get("slug", "")
@@ -639,7 +680,7 @@ def save_deployment(did: str, value: dict):
         if value.get("rotateToken") is True and old:
             dep["accessToken"] = secrets.token_urlsafe(32)
             put(db, "deployment", dep)
-        if not old or set(value) - {"status", "rotateToken"}:
+        if get(db, "playlist", dep["playlistId"]) and (not old or set(value) - {"status", "rotateToken"}):
             enqueue(db, "deployment_refresh", "Publish playlist", {"id": did}, did)
     return dep
 
@@ -647,13 +688,17 @@ def save_deployment(did: str, value: dict):
 @app.post(API + "/deployments/{did}/refresh")
 def refresh_deployment(did: str):
     with database() as db:
-        require(db, "deployment", did)
+        db.execute("BEGIN IMMEDIATE")
+        dep = require(db, "deployment", did)
+        if not get(db, "playlist", dep["playlistId"]):
+            raise HTTPException(409, "The source playlist was deleted")
         return enqueue(db, "deployment_refresh", "Refresh playlist now", {"id": did}, did)
 
 
 @app.post(API + "/deployments/{did}/restore/{version}")
 def restore(did: str, version: int):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         dep = require(db, "deployment", did)
         snapshot = next((v for v in dep["versions"] if v["versionNumber"] == version), None)
         if not snapshot:

@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { apiClient, request } from '../services/apiClient';
-import { createRefreshQueue, retainEqual } from '../services/liveRefresh';
+import { createRefreshQueue, reconcileCollection, retainEqual } from '../services/liveRefresh';
 import { useLiveRefresh } from '../services/useLiveRefresh';
 import { usePreference } from '../services/preferences';
 import { slugify } from '../services/playlistSerializer';
@@ -70,6 +70,7 @@ interface AppContextValue {
   channelMap: Record<string, Channel>;
   programmesByChannel: Record<string, EpgProgramme[]>;
   playlists: Playlist[];
+  stateReady: boolean;
   deployments: Deployment[];
   jobs: BackgroundJob[];
   discovery: DiscoverySummary | null;
@@ -156,11 +157,12 @@ interface AppContextValue {
     iconName?: Playlist['iconName'];
     channelIds?: string[];
     items?: PlaylistItem[];
-  }) => Playlist;
-  updatePlaylist: (playlistId: string, updater: (prev: Playlist) => Playlist) => void;
-  addChannelsToPlaylist: (playlistId: string, channelIds: string[]) => number;
-  duplicatePlaylist: (playlistId: string) => Playlist | null;
-  deletePlaylist: (playlistId: string) => void;
+  }) => Promise<Playlist | null>;
+  updatePlaylist: (playlistId: string, updater: (prev: Playlist) => Playlist) => Promise<boolean>;
+  addChannelsToPlaylist: (playlistId: string, channelIds: string[]) => Promise<number | null>;
+  addCustomChannel: (id: string, name: string, url: string) => Promise<boolean>;
+  duplicatePlaylist: (playlistId: string) => Promise<Playlist | null>;
+  deletePlaylist: (playlistId: string) => Promise<boolean>;
 
   // Deployment actions
   createDeployment: (
@@ -179,8 +181,8 @@ interface AppContextValue {
       | 'versions'
       | 'provenance'
     >
-  ) => Deployment;
-  updateDeployment: (deploymentId: string, patch: Partial<Deployment>) => void;
+  ) => Promise<boolean>;
+  updateDeployment: (deploymentId: string, patch: Partial<Deployment>) => Promise<boolean>;
   refreshDeploymentNow: (deploymentId: string) => void;
   togglePauseDeployment: (deploymentId: string) => void;
   restoreDeploymentVersion: (deploymentId: string, versionId: string) => void;
@@ -191,11 +193,19 @@ interface AppContextValue {
   refreshCatalog: () => void;
 }
 
+function upsert<T extends { id: string }>(rows: T[], value: T): T[] {
+  const index = rows.findIndex(row => row.id === value.id);
+  if (index < 0) return [...rows, value];
+  const row = retainEqual(rows[index], value);
+  if (row === rows[index]) return rows;
+  return rows.map((previous, i) => i === index ? row : previous);
+}
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activePage, setActivePage] = usePreference<PageId>('active-page', 'dashboard', true);
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [selectedPlaylistId, setSelectedPlaylistId] = usePreference<string | null>('selected-playlist', null, true);
   const [deployWizardPlaylistId, setDeployWizardPlaylistId] = useState<string | null>(null);
   const [logFilterRelatedId, setLogFilterRelatedId] = useState<string | null>(null);
   const [detailChannelId, setDetailChannelId] = useState<string | null>(null);
@@ -224,12 +234,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [server, setServer] = useState<ServerState>({
     channels: [], playlists: [], deployments: [], settings: {}, programmesByChannel: {},
   });
+  const [stateReady, setStateReady] = useState(false);
   const [discovered, setDiscovered] = useState<Record<string, Channel>>({});
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const pending = useRef(Promise.resolve());
   const mutationCount = useRef(0);
   const stateRef = useRef(server);
-  stateRef.current = server;
+  const commit = useCallback((update: (previous: ServerState) => ServerState) => {
+    const previous = stateRef.current;
+    const next = update(previous);
+    if (next !== previous) {
+      stateRef.current = next;
+      setServer(next);
+    }
+  }, []);
   const [activity, setActivity] = useState<{
     jobs: BackgroundJob[]; logs: ActivityLogEntry[]; discovery: DiscoverySummary | null;
   }>({ jobs: [], logs: [], discovery: null });
@@ -257,24 +275,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       async signal => {
         if (mutationCount.current) return;
         const value = await request<ServerState>('/state?include_activity=false', 'GET', undefined, signal);
+        if (!Array.isArray(value.playlists) || !Array.isArray(value.deployments) || !Array.isArray(value.channels)) {
+          throw new Error('The server returned an incomplete snapshot');
+        }
         errorShown = false;
         return value;
       },
       value => {
         if (!value || mutationCount.current) return;
-        const previous = stateRef.current;
-        const next = {
-          channels: retainEqual(previous.channels, value.channels),
-          playlists: retainEqual(previous.playlists, value.playlists),
-          deployments: retainEqual(previous.deployments, value.deployments),
-          settings: retainEqual(previous.settings, value.settings),
-          programmesByChannel: retainEqual(previous.programmesByChannel, value.programmesByChannel),
-          catalog: retainEqual(previous.catalog, value.catalog),
-        };
-        if ((Object.keys(next) as (keyof ServerState)[]).some(key => next[key] !== previous[key])) {
-          stateRef.current = next;
-          setServer(next);
-        }
+        setStateReady(true);
+        commit(previous => {
+          const next = {
+            channels: retainEqual(previous.channels, value.channels),
+            playlists: reconcileCollection(previous.playlists, value.playlists),
+            deployments: reconcileCollection(previous.deployments, value.deployments),
+            settings: retainEqual(previous.settings, value.settings),
+            programmesByChannel: retainEqual(previous.programmesByChannel, value.programmesByChannel),
+            catalog: retainEqual(previous.catalog, value.catalog),
+          };
+          return (Object.keys(next) as (keyof ServerState)[]).some(key => next[key] !== previous[key]) ? next : previous;
+        });
       },
       error => {
         if (!errorShown) report(error);
@@ -322,18 +342,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => media.removeEventListener('change', apply);
   }, [settings.theme]);
 
-  function mutate(work: () => Promise<unknown>) {
+  function enqueueMutation<T>(work: () => Promise<T>): Promise<T> {
     mutationCount.current++;
     snapshot.cancel();
-    pending.current = pending.current.then(async () => {
-      try { await work(); }
-      catch (error) { report(error); }
-      finally { mutationCount.current--; }
+    const result = pending.current.then(work).finally(() => {
+      mutationCount.current--;
       if (!mutationCount.current) {
         setActivityRevision(previous => previous + 1);
-        await refresh();
+        void refresh();
       }
     });
+    pending.current = result.then(() => {}, () => {});
+    return result;
+  }
+
+  async function mutate(work: () => Promise<unknown>): Promise<boolean> {
+    try {
+      await enqueueMutation(work);
+      return true;
+    } catch (error) {
+      report(error);
+      return false;
+    }
   }
 
   const [detailProgrammes, setDetailProgrammes] = useState<Record<string, EpgProgramme[]>>({});
@@ -366,51 +396,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const makeId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4)),
     value => value.toString(16).padStart(8, '0')).join('');
   const newItem = (channelId: string, order: number) => ({ itemId: makeId(), channelId, order });
-  const createPlaylist: AppContextValue['createPlaylist'] = data => {
+  function savePlaylist(playlist: Playlist) {
+    commit(previous => {
+      const playlists = upsert(previous.playlists, playlist);
+      return playlists === previous.playlists ? previous : { ...previous, playlists };
+    });
+  }
+  const createPlaylist: AppContextValue['createPlaylist'] = async data => {
     const id = makeId();
     const pl: Playlist = {
       id, name: data.name.trim(), description: data.description, slug: slugify(data.slug || data.name),
       coverAccent: data.coverAccent || '#6366f1', iconName: data.iconName || 'tv',
       epgMatchingMode: settings.epgMatchingMode,
-      items: data.items ?? (data.channelIds ?? []).map(newItem), createdAt: time(), updatedAt: time(),
+      items: data.items ?? [...new Set(data.channelIds ?? [])].map(newItem), createdAt: time(), updatedAt: time(),
       provenance: 'verified_backend',
     };
-    setServer(prev => ({ ...prev, playlists: [...prev.playlists, pl] }));
-    mutate(async () => {
-      const saved = await request<Playlist>(`/playlists/${id}`, 'PUT', pl);
-      const next = { ...stateRef.current, playlists: stateRef.current.playlists.map(p => p.id === id ? saved : p) };
-      stateRef.current = next;
-      setServer(next);
-    });
-    return pl;
-  };
-  const updatePlaylist: AppContextValue['updatePlaylist'] = (id, updater) => {
-    mutate(async () => {
-      const old = stateRef.current.playlists.find(pl => pl.id === id);
-      if (!old) throw new Error('Playlist is unavailable');
-      const saved = await request<Playlist>(`/playlists/${id}`, 'PUT', {
-        ...updater(old), baseUpdatedAt: old.updatedAt,
+    try {
+      return await enqueueMutation(async () => {
+        const saved = await request<Playlist>(`/playlists/${id}`, 'PUT', pl);
+        savePlaylist(saved);
+        return saved;
       });
-      const next = { ...stateRef.current, playlists: stateRef.current.playlists.map(pl => pl.id === id ? saved : pl) };
-      stateRef.current = next;
-      setServer(next);
+    } catch (error) {
+      report(error);
+      return null;
+    }
+  };
+  const updatePlaylist: AppContextValue['updatePlaylist'] = (id, updater) => mutate(async () => {
+    const old = stateRef.current.playlists.find(pl => pl.id === id);
+    if (!old) throw new Error('Playlist is unavailable');
+    const saved = await request<Playlist>(`/playlists/${encodeURIComponent(id)}`, 'PUT', {
+      ...updater(old), baseUpdatedAt: old.updatedAt,
     });
+    savePlaylist(saved);
+  });
+  const addChannelsToPlaylist: AppContextValue['addChannelsToPlaylist'] = async (id, channelIds) => {
+    let added = 0;
+    const success = await mutate(async () => {
+      const result = await request<{ playlist: Playlist; added: number; channels: Channel[] }>(
+        `/playlists/${encodeURIComponent(id)}/items`, 'POST', { channelIds: [...new Set(channelIds)] });
+      if (result.channels.length) {
+        setDiscovered(previous => ({ ...Object.fromEntries(result.channels.map(channel => [channel.id, channel])), ...previous }));
+      }
+      savePlaylist(result.playlist);
+      added = result.added;
+      pushToast(added ? `Added ${added} channel${added === 1 ? '' : 's'} to ${result.playlist.name}`
+        : 'These channels are already in the playlist', added ? 'success' : 'info');
+    });
+    return success ? added : null;
   };
-  const addChannelsToPlaylist: AppContextValue['addChannelsToPlaylist'] = (id, ids) => {
-    const pl = server.playlists.find(p => p.id === id);
-    if (!pl) return 0;
-    const additions = Array.from(new Set(ids)).filter(cid => !pl.items.some(i => i.channelId === cid));
-    updatePlaylist(id, p => ({ ...p, items: [...p.items, ...additions
-      .filter(cid => !p.items.some(i => i.channelId === cid)).map((cid, i) => newItem(cid, p.items.length + i))] }));
-    return additions.length;
-  };
-  const duplicatePlaylist = (id: string) => {
-    const pl = server.playlists.find(p => p.id === id);
+  const addCustomChannel: AppContextValue['addCustomChannel'] = (id, name, url) => mutate(async () => {
+    const { playlist, channel } = await request<{ playlist: Playlist; channel: Channel }>(
+      `/playlists/${encodeURIComponent(id)}/custom-channel`, 'POST', { name, url });
+    rememberChannels([channel]);
+    savePlaylist(playlist);
+    pushToast('Custom channel added', 'success');
+  });
+  const duplicatePlaylist: AppContextValue['duplicatePlaylist'] = async id => {
+    const pl = stateRef.current.playlists.find(p => p.id === id);
     return pl ? createPlaylist({ ...pl, name: `${pl.name} (Copy)`, items: pl.items.map(i => ({ ...i, itemId: makeId() })) }) : null;
   };
   const setChannel = (cid: string, patch: Partial<Channel>) => mutate(async () => {
     const saved = await request<Channel>(`/channels/${encodeURIComponent(cid)}`, 'PUT', patch);
     rememberChannels([saved]);
+    commit(previous => ({
+      ...previous,
+      channels: previous.channels.map(channel => channel.id === cid ? { ...channel, ...patch } : channel),
+    }));
   });
   const testChannelStream = async (cid: string, sid?: string) => {
     try {
@@ -460,14 +512,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...(fallbackProviderIds ? { fallbackProviderIds } : {}),
     } });
   };
-  const createDeployment: AppContextValue['createDeployment'] = config => {
-    const id = makeId();
-    const dep: Deployment = { ...config, id, status: 'refreshing', channelCount: 0, workingStreams: 0,
-      epgCoveragePct: 0, lastRefreshedAt: '', nextScheduledRefreshAt: '', createdAt: time(), updatedAt: time(),
-      currentVersion: 0, versions: [], provenance: 'verified_backend' };
-    mutate(() => request(`/deployments/${id}`, 'PUT', config));
-    return dep;
-  };
+  function saveDeployment(deployment: Deployment) {
+    commit(previous => ({ ...previous, deployments: upsert(previous.deployments, deployment) }));
+  }
+  const updateDeployment: AppContextValue['updateDeployment'] = (id, patch) => mutate(async () => {
+    saveDeployment(await request<Deployment>(`/deployments/${encodeURIComponent(id)}`, 'PUT', patch));
+  });
+  const createDeployment: AppContextValue['createDeployment'] = config => updateDeployment(makeId(), config);
 
   const fetchDiscoveryResults: AppContextValue['fetchDiscoveryResults'] = useCallback(
     (runId, filter, page = 0, pageSize = 50, selectAll = false, signal) =>
@@ -482,7 +533,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logFilterRelatedId, openLogsForRelated: id => { setLogFilterRelatedId(id); setActivePage('logs'); },
     detailChannelId, openChannelDetails: setDetailChannelId, smartMatchTarget,
     openSmartEpgMatcher: setSmartMatchTarget,
-    channels, channelMap, programmesByChannel, playlists: server.playlists,
+    channels, channelMap, programmesByChannel, playlists: server.playlists, stateReady,
     countries: server.catalog?.countries ?? [],
     catalogCategories: (server.catalog?.categories ?? []).map(c => c.name),
     catalogLanguages: (server.catalog?.languages ?? []).map(l => l.name),
@@ -555,22 +606,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const result = await request<{ deleted: number }>('/jobs/history', 'DELETE');
       pushToast('Job history cleared', 'success', `${result.deleted} terminal job records removed.`);
     }),
-    createPlaylist, updatePlaylist, addChannelsToPlaylist, duplicatePlaylist,
-    deletePlaylist: id => mutate(() => request(`/playlists/${id}`, 'DELETE', {})),
-    importPlaylist: async input => {
+    createPlaylist, updatePlaylist, addChannelsToPlaylist, addCustomChannel, duplicatePlaylist,
+    deletePlaylist: id => mutate(async () => {
+      const result = await request<{ deployments: Deployment[] }>(`/playlists/${encodeURIComponent(id)}`, 'DELETE');
+      commit(previous => ({ ...previous,
+        playlists: previous.playlists.filter(playlist => playlist.id !== id),
+        deployments: result.deployments.reduce(upsert<Deployment>, previous.deployments),
+      }));
+      setSelectedPlaylistId(previous => previous === id ? null : previous);
+    }),
+    importPlaylist: input => enqueueMutation(async () => {
       const pl = await request<Playlist>('/import', 'POST', input);
-      await refresh();
+      savePlaylist(pl);
       return pl;
-    },
-    createDeployment,
-    updateDeployment: (id, patch) => mutate(() => request(`/deployments/${id}`, 'PUT', patch)),
+    }),
+    createDeployment, updateDeployment,
     refreshDeploymentNow: id => mutate(() => request(`/deployments/${id}/refresh`, 'POST', {})),
     togglePauseDeployment: id => {
-      const dep = server.deployments.find(d => d.id === id);
-      if (dep) mutate(() => request(`/deployments/${id}`, 'PUT', { status: dep.status === 'paused' ? 'active' : 'paused' }));
+      const dep = stateRef.current.deployments.find(d => d.id === id);
+      if (dep) void updateDeployment(id, { status: dep.status === 'paused' ? 'active' : 'paused' });
     },
-    restoreDeploymentVersion: (id, version) => mutate(() => request(`/deployments/${id}/restore/${version}`, 'POST', {})),
-    deleteDeployment: id => mutate(() => request(`/deployments/${id}`, 'DELETE', {})),
+    restoreDeploymentVersion: (id, version) => mutate(async () => {
+      saveDeployment(await request<Deployment>(`/deployments/${id}/restore/${version}`, 'POST', {}));
+    }),
+    deleteDeployment: id => mutate(async () => {
+      await request(`/deployments/${id}`, 'DELETE');
+      commit(previous => ({ ...previous, deployments: previous.deployments.filter(dep => dep.id !== id) }));
+    }),
     updateSettings: patch => mutate(() => request('/settings', 'PUT', { ...settings, ...patch })),
     refreshCatalog: () => { startJob('catalog_refresh', 'Refresh IPTV-org catalogs', {}); },
   };

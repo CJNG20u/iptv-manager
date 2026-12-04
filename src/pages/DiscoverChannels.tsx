@@ -51,6 +51,7 @@ export const DiscoverChannels: React.FC = () => {
     countries: COUNTRIES, catalogCategories, catalogLanguages: languages, rememberChannels,
     programmesByChannel,
     playlists,
+    stateReady,
     jobs,
     openChannelDetails,
     openSmartEpgMatcher,
@@ -99,6 +100,7 @@ export const DiscoverChannels: React.FC = () => {
   // Add to playlist / Create playlist modals
   const [addModalChannelIds, setAddModalChannelIds] = useState<string[] | null>(null);
   const [createModalChannelIds, setCreateModalChannelIds] = useState<string[] | null>(null);
+  const [savingPlaylist, setSavingPlaylist] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [newPlaylistDesc, setNewPlaylistDesc] = useState('');
   const [categorySelectOpen, setCategorySelectOpen] = useState(false);
@@ -404,16 +406,19 @@ export const DiscoverChannels: React.FC = () => {
     setFindingEpgId(null);
   };
 
-  const handleCreatePlaylistSubmit = (e: React.FormEvent) => {
+  const handleCreatePlaylistSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!createModalChannelIds || !newPlaylistName.trim()) return;
-    const pl = createPlaylist({
+    if (savingPlaylist || !createModalChannelIds || !newPlaylistName.trim()) return;
+    setSavingPlaylist(true);
+    const pl = await createPlaylist({
       name: newPlaylistName,
       description:
         newPlaylistDesc.trim() ||
         `Created from Discover Channels (${createModalChannelIds.length} channels).`,
       channelIds: createModalChannelIds,
     });
+    setSavingPlaylist(false);
+    if (!pl) return;
     setCreateModalChannelIds(null);
     setNewPlaylistName('');
     setNewPlaylistDesc('');
@@ -1425,6 +1430,7 @@ export const DiscoverChannels: React.FC = () => {
                 </p>
               </div>
               <button
+                disabled={savingPlaylist}
                 onClick={() => setAddModalChannelIds(null)}
                 className="p-1.5 rounded-lg text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#232830]"
               >
@@ -1436,10 +1442,12 @@ export const DiscoverChannels: React.FC = () => {
               {playlists.map((pl) => (
                 <button
                   key={pl.id}
-                  onClick={() => {
-                    addChannelsToPlaylist(pl.id, addModalChannelIds);
-                    setAddModalChannelIds(null);
-                    setSelectedIds(new Set());
+                  disabled={savingPlaylist}
+                  onClick={async () => {
+                    setSavingPlaylist(true);
+                    const added = await addChannelsToPlaylist(pl.id, addModalChannelIds);
+                    setSavingPlaylist(false);
+                    if (added !== null) setAddModalChannelIds(null);
                   }}
                   className="w-full flex items-center justify-between gap-3 p-3 rounded-lg border border-neutral-200 dark:border-[#2A3038] hover:border-emerald-500/60 hover:bg-neutral-50 dark:hover:bg-[#1F242A] text-left transition-colors"
                 >
@@ -1456,7 +1464,7 @@ export const DiscoverChannels: React.FC = () => {
               ))}
               {playlists.length === 0 && (
                 <p className="text-xs text-neutral-500 py-4 text-center">
-                  No playlists exist yet. Create one below.
+                  {stateReady ? 'No playlists exist yet. Create one below.' : 'Loading playlists…'}
                 </p>
               )}
             </div>
@@ -1464,6 +1472,7 @@ export const DiscoverChannels: React.FC = () => {
             <div className="mt-4 pt-4 border-t border-neutral-200 dark:border-[#242930] flex items-center justify-between">
               <button
                 onClick={() => {
+                  if (savingPlaylist) return;
                   const ids = addModalChannelIds;
                   setAddModalChannelIds(null);
                   setCreateModalChannelIds(ids);
@@ -1473,6 +1482,7 @@ export const DiscoverChannels: React.FC = () => {
                 + Create new playlist instead
               </button>
               <button
+                disabled={savingPlaylist}
                 onClick={() => setAddModalChannelIds(null)}
                 className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300"
               >
@@ -1506,6 +1516,7 @@ export const DiscoverChannels: React.FC = () => {
               </div>
               <button
                 type="button"
+                disabled={savingPlaylist}
                 onClick={() => setCreateModalChannelIds(null)}
                 className="p-1.5 rounded-lg text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#232830]"
               >
@@ -1544,6 +1555,7 @@ export const DiscoverChannels: React.FC = () => {
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={savingPlaylist}
                 onClick={() => setCreateModalChannelIds(null)}
                 className="px-4 py-2 text-sm font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300"
               >
@@ -1551,6 +1563,7 @@ export const DiscoverChannels: React.FC = () => {
               </button>
               <button
                 type="submit"
+                disabled={savingPlaylist}
                 className="px-4 py-2 text-sm font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
               >
                 Create & Open Editor

@@ -7,6 +7,8 @@ import re
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +18,7 @@ from defusedxml.common import EntitiesForbidden
 from httpx import ASGITransport, AsyncClient
 
 from backend import cancellation, discovery, engine, jobs, schedules, store
-from backend.api import app
+from backend.api import app, persist_playlist
 from backend.catalog import broadcast_countries, make_channel, stream
 from backend.network import FetchError, endpoint
 from backend.playlist import ASSETS
@@ -206,6 +208,48 @@ class ApiTests(unittest.TestCase):
             result = self.client.get("/api/v1/catalog", params={"sort": sort}).json()
             self.assertEqual([item["id"] for item in result["channels"]], expected)
 
+    def test_playlist_append_is_atomic_deduplicated_and_does_not_replace_other_playlists(self):
+        def imported(name):
+            return self.client.post("/api/v1/import", json={"name": name, "text":
+                f"#EXTM3U\n#EXTINF:-1,{name}\nhttps://example.org/feed\n"}).json()
+
+        target, other = imported("Target"), imported("Other")
+        feed = self.add_catalog(catalog_channel("New.us@SD", "New feed"))
+        second_feed = self.add_catalog(catalog_channel("Bulk.us@SD", "Bulk feed"))
+        path = f"/api/v1/playlists/{target['id']}/items"
+        before_commit, release = Event(), Event()
+
+        def pause_write(db, playlist, existing):
+            channels = persist_playlist(db, playlist, existing)
+            before_commit.set()
+            self.assertTrue(release.wait(5))
+            return channels
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with patch("backend.api.persist_playlist", side_effect=pause_write):
+                first = executor.submit(self.client.post, path, json={"channelIds": [feed["id"]]})
+                try:
+                    self.assertTrue(before_commit.wait(5))
+                    visible = {p["id"]: p for p in self.client.get("/api/v1/state").json()["playlists"]}
+                    self.assertEqual(visible, {target["id"]: target, other["id"]: other})
+                    bulk = executor.submit(self.client.post, path,
+                                           json={"channelIds": [feed["id"], second_feed["id"], second_feed["id"]]})
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5).json()["added"], 1)
+                result = bulk.result(timeout=5).json()
+        self.assertEqual(result["added"], 1)
+        self.assertEqual([item["channelId"] for item in result["playlist"]["items"]],
+                         [target["items"][0]["channelId"], feed["id"], second_feed["id"]])
+        self.assertEqual(result["playlist"]["items"][0]["publishedId"], target["items"][0]["publishedId"])
+        self.assertEqual(self.client.post(path, json={"channelIds": ["missing"]}).status_code, 404)
+        self.assertEqual(self.client.post(path, json={"channelIds": [feed["id"]]}).json()["added"], 0)
+        self.assertEqual(self.client.put(f"/api/v1/playlists/{target['id']}", json={
+            **target, "baseUpdatedAt": target["updatedAt"],
+        }).status_code, 409)
+        visible = {p["id"]: p for p in TestClient().get("/api/v1/state").json()["playlists"]}
+        self.assertEqual(visible, {target["id"]: result["playlist"], other["id"]: other})
+
     def test_starter_and_import_metadata(self):
         starter = self.client.post("/api/v1/import", json={"starter": True}).json()
         self.assertEqual(starter["name"], "XLab USA & Mexico")
@@ -260,6 +304,13 @@ class ApiTests(unittest.TestCase):
         self.assertIn("Edited", self.client.get(root+"playlist.m3u", params=token).text)
         self.assertEqual(self.client.post("/api/v1/deployments/test/restore/1", json={}).status_code, 200)
         self.assertEqual(self.client.get(root+"playlist.m3u", params=token).text, m3u)
+        deleted = self.client.delete(f"/api/v1/playlists/{pl['id']}")
+        self.assertEqual(deleted.json()["deployments"][0]["status"], "paused")
+        self.assertEqual(self.client.put(f"/api/v1/playlists/{pl['id']}", json={
+            **pl, "baseUpdatedAt": pl["updatedAt"],
+        }).status_code, 409)
+        self.assertEqual(self.client.get(root+"playlist.m3u", params=token).text, m3u)
+        self.assertEqual(self.client.post("/api/v1/deployments/test/refresh", json={}).status_code, 409)
 
     def add_catalog(self, ch, epg_mapped=None):
         mapped = int(bool(ch["feed"].get("epgMapped", False))) if epg_mapped is None else int(epg_mapped)

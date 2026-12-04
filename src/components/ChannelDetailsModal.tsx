@@ -57,6 +57,7 @@ export const ChannelDetailsModal: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<'idle' | 'playing_test' | 'unsupported'>('idle');
   const [muted, setMuted] = useState(true);
+  const [addingToPlaylist, setAddingToPlaylist] = useState(false);
   const [playlistPickerOpen, setPlaylistPickerOpen] = useState(false);
 
   const programmes = useMemo(
@@ -254,9 +255,12 @@ export const ChannelDetailsModal: React.FC = () => {
                   {playlists.map((pl) => (
                     <button
                       key={pl.id}
-                      onClick={() => {
-                        addChannelsToPlaylist(pl.id, [channel.id]);
-                        setPlaylistPickerOpen(false);
+                      disabled={addingToPlaylist}
+                      onClick={async () => {
+                        setAddingToPlaylist(true);
+                        const added = await addChannelsToPlaylist(pl.id, [channel.id]);
+                        setAddingToPlaylist(false);
+                        if (added !== null) setPlaylistPickerOpen(false);
                       }}
                       className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-neutral-100 dark:hover:bg-[#232830] text-neutral-800 dark:text-neutral-200 flex items-center justify-between"
                     >

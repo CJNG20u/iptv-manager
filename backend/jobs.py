@@ -612,6 +612,7 @@ def publish(job, deployment, playlist, pairs, start, failures):
                 for key, value in counts.items():
                     metrics[group][key] += value
             entries.append((item, ch, cid, source, guide))
+        db.execute("BEGIN IMMEDIATE")
         current = get(db, "deployment", did)
         if not current or db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] == "cancelled":
             raise Cancelled
@@ -699,6 +700,8 @@ def execute(job):
             if not deployment:
                 raise Cancelled
             playlist = get(db, "playlist", deployment["playlistId"])
+            if not playlist:
+                raise Cancelled
             pairs = [(channel(db, item["channelId"]), item) for item in playlist["items"]]
         if any(ch is None for ch, _ in pairs):
             raise ValueError("Playlist references a missing feed")
@@ -774,7 +777,7 @@ def worker():
                        completedAt=timestamp())
                 if job["type"] == "deployment_refresh":
                     dep = get(db, "deployment", job["relatedId"])
-                    if dep:
+                    if dep and dep["status"] != "paused":
                         dep.update(status="error", nextScheduledRefreshAt=(
                             engine.now() + timedelta(minutes=30)).isoformat())
                         put(db, "deployment", dep)

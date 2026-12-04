@@ -52,6 +52,7 @@ export const Playlists: React.FC = () => {
     channelMap,
     programmesByChannel,
     playlists,
+    stateReady,
     deployments,
     settings,
     selectedPlaylistId,
@@ -59,6 +60,8 @@ export const Playlists: React.FC = () => {
     createPlaylist,
     importPlaylist,
     updatePlaylist,
+    addChannelsToPlaylist,
+    addCustomChannel,
     duplicatePlaylist,
     deletePlaylist,
     openDeployWizardForPlaylist,
@@ -75,6 +78,7 @@ export const Playlists: React.FC = () => {
   } = useApp();
 
   // Directory modals
+  const [creating, setCreating] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Playlist | null>(null);
@@ -132,16 +136,19 @@ export const Playlists: React.FC = () => {
   const [epgAuditBanner, setEpgAuditBanner] = useState<string | null>(null);
   const [showFlaggedOnly, setShowFlaggedOnly] = useState(false);
 
-  const handleCreatePlaylist = (e: React.FormEvent) => {
+  const handleCreatePlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formName.trim()) return;
-    const pl = createPlaylist({
+    if (creating || !formName.trim()) return;
+    setCreating(true);
+    const pl = await createPlaylist({
       name: formName,
       description: formDesc,
       slug: formSlug || formName,
       coverAccent: formAccent,
       channelIds: [],
     });
+    setCreating(false);
+    if (!pl) return;
     setCreateOpen(false);
     setFormName('');
     setFormDesc('');
@@ -177,15 +184,14 @@ export const Playlists: React.FC = () => {
     reader.readAsText(file);
   };
 
-  const [preview, setPreview] = useState({ m3u: '', xmltv: '' });
+  const [preview, setPreview] = useState({ m3u: 'Loading…', xmltv: 'Loading…' });
   useEffect(() => {
     if (!previewModalOpen || !activePlaylist) return;
-    let active = true;
-    setPreview({ m3u: 'Loading…', xmltv: 'Loading…' });
-    request<{ m3u: string; xmltv: string }>(`/playlists/${activePlaylist.id}/preview`)
-      .then(result => { if (active) setPreview(result); })
-      .catch(error => { if (active) setPreview({ m3u: error.message, xmltv: error.message }); });
-    return () => { active = false; };
+    const controller = new AbortController();
+    request<{ m3u: string; xmltv: string }>(`/playlists/${activePlaylist.id}/preview`, 'GET', undefined, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setPreview(result); })
+      .catch(error => { if (!controller.signal.aborted) pushToast('Preview could not be refreshed', 'error', error.message); });
+    return () => controller.abort();
   }, [previewModalOpen, activePlaylist?.id, activePlaylist?.updatedAt]);
 
   const exportPlaylist = async (pl: Playlist, type: 'm3u' | 'xmltv') => {
@@ -212,39 +218,35 @@ export const Playlists: React.FC = () => {
     [activePlaylist, channelMap]
   );
 
-  const reorderItems = (nextList: PlaylistItem[]) => {
-    if (!activePlaylist) return;
-    const normalized = nextList.map((item, idx) => ({ ...item, order: idx }));
-    updatePlaylist(activePlaylist.id, (pl) => ({ ...pl, items: normalized }));
+  const editItems = (edit: (items: PlaylistItem[]) => PlaylistItem[]) => {
+    if (!activePlaylist) return Promise.resolve(false);
+    return updatePlaylist(activePlaylist.id, playlist => ({
+      ...playlist,
+      items: edit([...playlist.items].sort((a, b) => a.order - b.order)),
+    }));
   };
 
   const handleDropOnItem = (targetItemId: string) => {
-    if (!draggedItemId || draggedItemId === targetItemId) {
-      setDraggedItemId(null);
-      return;
-    }
-    const list = [...sortedItems];
-    const fromIdx = list.findIndex((i) => i.itemId === draggedItemId);
-    const toIdx = list.findIndex((i) => i.itemId === targetItemId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const [moved] = list.splice(fromIdx, 1);
-    list.splice(toIdx, 0, moved);
-    reorderItems(list);
+    const movedId = draggedItemId;
     setDraggedItemId(null);
+    if (!movedId || movedId === targetItemId) return;
+    void editItems(items => {
+      const from = items.findIndex(item => item.itemId === movedId);
+      const to = items.findIndex(item => item.itemId === targetItemId);
+      if (from >= 0 && to >= 0) items.splice(to, 0, ...items.splice(from, 1));
+      return items;
+    });
   };
 
-  const moveItemByOffset = (itemId: string, delta: -1 | 1) => {
-    const list = [...sortedItems];
-    const idx = list.findIndex((i) => i.itemId === itemId);
-    const nextIdx = idx + delta;
-    if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
-    const [moved] = list.splice(idx, 1);
-    list.splice(nextIdx, 0, moved);
-    reorderItems(list);
-  };
+  const moveItemByOffset = (itemId: string, delta: -1 | 1) => editItems(items => {
+    const from = items.findIndex(item => item.itemId === itemId);
+    const to = from + delta;
+    if (from >= 0 && to >= 0 && to < items.length) items.splice(to, 0, ...items.splice(from, 1));
+    return items;
+  });
 
-  const handleSortBy = (key: 'country' | 'category' | 'name') => {
-    const list = [...sortedItems].sort((a, b) => {
+  const handleSortBy = async (key: 'country' | 'category' | 'name') => {
+    const saved = await editItems(items => items.sort((a, b) => {
       const ca = channelMap[a.channelId];
       const cb = channelMap[b.channelId];
       if (!ca || !cb) return 0;
@@ -255,40 +257,39 @@ export const Playlists: React.FC = () => {
         return ga.localeCompare(gb) || ca.name.localeCompare(cb.name);
       }
       return (a.customName || ca.name).localeCompare(b.customName || cb.name);
-    });
-    reorderItems(list);
-    pushToast(`Sorted playlist by ${key}`, 'info');
+    }));
+    if (saved) pushToast(`Sorted playlist by ${key}`, 'info');
   };
 
-  const handleRemoveDuplicates = () => {
-    if (!activePlaylist) return;
-    const seen = new Set<string>();
-    const unique: PlaylistItem[] = [];
-    for (const item of sortedItems) {
-      if (!seen.has(item.channelId)) {
+  const handleRemoveDuplicates = async () => {
+    let removed = 0;
+    const saved = await editItems(items => {
+      const seen = new Set<string>();
+      return items.filter(item => {
+        if (seen.has(item.channelId)) {
+          removed++;
+          return false;
+        }
         seen.add(item.channelId);
-        unique.push(item);
-      }
-    }
-    const removed = sortedItems.length - unique.length;
-    reorderItems(unique);
-    pushToast(`Removed ${removed} duplicate channel${removed === 1 ? '' : 's'}`, 'success');
+        return true;
+      });
+    });
+    if (saved) pushToast(`Removed ${removed} duplicate channel${removed === 1 ? '' : 's'}`, 'success');
   };
 
-  const handleRemoveSelected = () => {
-    if (!activePlaylist || selectedItemIds.size === 0) return;
-    const remaining = sortedItems.filter((i) => !selectedItemIds.has(i.itemId));
-    reorderItems(remaining);
-    pushToast(`Removed ${selectedItemIds.size} channel${selectedItemIds.size === 1 ? '' : 's'}`, 'info');
-    setSelectedItemIds(new Set());
+  const handleRemoveSelected = async () => {
+    if (!selectedItemIds.size) return;
+    const saved = await editItems(items => items.filter(item => !selectedItemIds.has(item.itemId)));
+    if (saved) setSelectedItemIds(previous => new Set([...previous].filter(id => !selectedItemIds.has(id))));
   };
 
-  const handleApplyBulkGroup = () => {
-    if (!activePlaylist || !bulkGroupInput.trim()) return;
-    const updated = sortedItems.map((i) =>
-      selectedItemIds.has(i.itemId) ? { ...i, customGroup: bulkGroupInput.trim() } : i
-    );
-    reorderItems(updated);
+  const handleApplyBulkGroup = async () => {
+    const customGroup = bulkGroupInput.trim();
+    if (!customGroup) return;
+    const saved = await editItems(items => items.map(item =>
+      selectedItemIds.has(item.itemId) ? { ...item, customGroup } : item,
+    ));
+    if (!saved) return;
     setBulkGroupOpen(false);
     setBulkGroupInput('');
     pushToast(`Updated custom group for ${selectedItemIds.size} channels`, 'success');
@@ -306,13 +307,13 @@ export const Playlists: React.FC = () => {
     });
   };
 
-  const saveInlineEdit = (itemId: string) => {
+  const saveInlineEdit = async (itemId: string) => {
     if (!activePlaylist) return;
     if (editItemDraft.customLogoUrl.trim() && !/^https?:\/\//i.test(editItemDraft.customLogoUrl.trim())) {
       pushToast('Enter an HTTP or HTTPS logo URL', 'error');
       return;
     }
-    const next = sortedItems.map((i) =>
+    const saved = await editItems(items => items.map((i) =>
       i.itemId === itemId
         ? {
             ...i,
@@ -323,8 +324,8 @@ export const Playlists: React.FC = () => {
             customLogoUrl: editItemDraft.customLogoUrl.trim() || undefined,
           }
         : i
-    );
-    reorderItems(next);
+    ));
+    if (!saved) return;
     setEditingItemId(null);
     pushToast('Channel customization saved', 'success');
   };
@@ -498,7 +499,7 @@ export const Playlists: React.FC = () => {
               <span>Add Channels</span>
             </button>
             <button
-              onClick={() => setPreviewModalOpen(true)}
+              onClick={() => { setPreview({ m3u: 'Loading…', xmltv: 'Loading…' }); setPreviewModalOpen(true); }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
             >
               <Code className="w-3.5 h-3.5" />
@@ -1041,7 +1042,7 @@ export const Playlists: React.FC = () => {
                             </button>
                             <button
                               onClick={() => {
-                                reorderItems(sortedItems.filter((i) => i.itemId !== item.itemId));
+                                void editItems(items => items.filter(i => i.itemId !== item.itemId));
                               }}
                               className="p-1.5 rounded text-neutral-400 hover:text-rose-600 hover:bg-rose-500/10"
                               title="Remove from playlist"
@@ -1096,15 +1097,16 @@ export const Playlists: React.FC = () => {
         {editMetaOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                updatePlaylist(activePlaylist.id, (pl) => ({
+                const saved = await updatePlaylist(activePlaylist.id, (pl) => ({
                   ...pl,
                   name: metaDraft.name.trim() || pl.name,
                   description: metaDraft.description.trim(),
                   slug: slugify(metaDraft.slug || metaDraft.name),
                   coverAccent: metaDraft.coverAccent,
                 }));
+                if (!saved) return;
                 setEditMetaOpen(false);
                 pushToast('Playlist details updated', 'success');
               }}
@@ -1193,17 +1195,13 @@ export const Playlists: React.FC = () => {
                 <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <form className="flex flex-wrap items-end gap-2 pb-3" onSubmit={async event => {
                 event.preventDefault();
+                if (addingCustom) return;
                 setAddingCustom(true);
-                try {
-                  await request(`/playlists/${activePlaylist.id}/custom-channel`, 'POST',
-                    { name: customName, url: customStreamUrl });
+                const saved = await addCustomChannel(activePlaylist.id, customName, customStreamUrl);
+                setAddingCustom(false);
+                if (saved) {
                   setCustomName('');
                   setCustomStreamUrl('');
-                  pushToast('Custom channel added', 'success');
-                } catch (error) {
-                  pushToast('Custom channel could not be added', 'error', String(error));
-                } finally {
-                  setAddingCustom(false);
                 }
               }}>
                 <input required value={customName} onChange={event => setCustomName(event.target.value)}
@@ -1240,25 +1238,15 @@ export const Playlists: React.FC = () => {
                         </div>
                       </div>
                       <button
-                        onClick={() => {
-                          const nextItem: PlaylistItem = {
-                            itemId: `itm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                            channelId: ch.id,
-                            order: activePlaylist.items.length,
-                          };
-                          updatePlaylist(activePlaylist.id, (pl) => ({
-                            ...pl,
-                            items: [...pl.items, nextItem],
-                          }));
-                          pushToast(`Added ${ch.name}`, 'success');
-                        }}
+                        disabled={alreadyIn}
+                        onClick={() => void addChannelsToPlaylist(activePlaylist.id, [ch.id])}
                         className={`px-2.5 py-1 text-xs font-medium rounded-md shrink-0 ${
                           alreadyIn
                             ? 'bg-neutral-100 dark:bg-[#232830] text-neutral-500'
                             : 'bg-emerald-600/12 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/20'
                         }`}
                       >
-                        {alreadyIn ? '+ Again' : '+ Add'}
+                        {alreadyIn ? 'Added' : '+ Add'}
                       </button>
                     </div>
                   );
@@ -1469,7 +1457,9 @@ export const Playlists: React.FC = () => {
         </div>
       </div>
 
-      {playlists.length === 0 ? (
+      {!stateReady && playlists.length === 0 ? (
+        <p role="status" className="text-sm text-neutral-500">Loading playlists…</p>
+      ) : playlists.length === 0 ? (
         <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
           <Tv className="w-8 h-8 text-neutral-400 mx-auto" />
           <h2 className="mt-3 text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
@@ -1694,6 +1684,7 @@ export const Playlists: React.FC = () => {
               </button>
               <button
                 type="submit"
+                disabled={creating}
                 className="px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
               >
                 Create Playlist
@@ -1775,13 +1766,12 @@ export const Playlists: React.FC = () => {
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title={`Delete "${deleteTarget?.name}"?`}
-        description="This removes the playlist from your workspace. Any existing deployments linked to it will retain their last snapshot until deleted separately."
+        description="This removes the playlist from your workspace. Linked deployments will pause and keep serving their last published version."
         confirmLabel="Delete Playlist"
         destructive
         onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => {
-          if (deleteTarget) deletePlaylist(deleteTarget.id);
-          setDeleteTarget(null);
+        onConfirm={async () => {
+          if (deleteTarget && await deletePlaylist(deleteTarget.id)) setDeleteTarget(null);
         }}
       />
     </div>

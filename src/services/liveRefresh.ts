@@ -48,3 +48,15 @@ export function reconcileRows<T extends { id: string }>(previous: T[], next: T[]
   const rows = next.map(row => retainEqual(byId.get(row.id), row) ?? row);
   return rows.length === previous.length && rows.every((row, index) => row === previous[index]) ? previous : rows;
 }
+
+// Keep the displayed order of known entities when the server returns a different order.
+export function reconcileCollection<T extends { id: string }>(previous: T[], next: T[]): T[] {
+  const byId = new Map(next.map(row => [row.id, row]));
+  const ordered: T[] = [];
+  for (const row of previous) {
+    const updated = byId.get(row.id);
+    if (updated) ordered.push(updated);
+    byId.delete(row.id);
+  }
+  return reconcileRows(previous, [...ordered, ...byId.values()]);
+}

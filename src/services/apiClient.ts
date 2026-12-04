@@ -5,6 +5,7 @@ import type {
 export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch('/api/v1' + path, {
     method,
+    cache: 'no-store',
     signal,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -23,9 +24,9 @@ export const apiClient = {
     return request<Partial<StreamSource>>(
       `/channels/${id(channel.id)}/streams/${id(streamId)}/probe`, 'POST', {});
   },
-  fetchSmartEpgSuggestions(channel: Channel, mode: EpgMatchingMode, q = '') {
+  fetchSmartEpgSuggestions(channel: Channel, mode: EpgMatchingMode, q = '', signal?: AbortSignal) {
     return request<{ suggestions: EpgMatchSuggestion[] }>(
-      `/epg/match/${id(channel.id)}?${new URLSearchParams({ mode, q })}`);
+      `/epg/match/${id(channel.id)}?${new URLSearchParams({ mode, q })}`, 'GET', undefined, signal);
   },
   async searchEpgMappings(channel: Channel, query: string) {
     return (await this.fetchSmartEpgSuggestions(channel, 'manual', query)).suggestions;

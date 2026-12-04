@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRefreshQueue, reconcileRows } from '../src/services/liveRefresh.ts';
+import { createRefreshQueue, reconcileCollection, reconcileRows } from '../src/services/liveRefresh.ts';
 
 test('refreshes are serialized and coalesced', async () => {
   const values: number[] = [];
@@ -63,4 +63,15 @@ test('failed refreshes retain the last successful snapshot; new feeds reuse unch
   const second = rows;
   await queue.refresh();
   assert.equal(rows, second);
+});
+
+test('playlist refresh retains the order and identities of unrelated playlists', () => {
+  const first = { id: 'first', items: ['feed-a'] };
+  const second = { id: 'second', items: ['feed-b'] };
+  const updated = { ...first, items: ['feed-a', 'feed-c'] };
+  const previous = [first, second];
+  assert.equal(reconcileCollection(previous, [{ ...second }, { ...first }]), previous);
+  const result = reconcileCollection(previous, [{ ...second }, updated]);
+  assert.deepEqual(result, [updated, second]);
+  assert.equal(result[1], second);
 });

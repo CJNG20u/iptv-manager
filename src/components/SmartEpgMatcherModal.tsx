@@ -81,35 +81,33 @@ export const SmartEpgMatcherModal: React.FC = () => {
 
   const lastCompletedEpg = jobs.find(job => job.type === 'epg_retrieval' && job.status === 'completed')?.id;
   useEffect(() => {
-    if (!channel) return;
-    let cancelled = false;
-    setLoadingSuggestions(true);
     setActiveTab('suggestions');
+    setSuggestions([]);
+    setPreviewSuggestionId(null);
+    setCompareIds([null, null]);
     setManualQuery('');
     setManualResults([]);
     setMismatchConfirm(null);
+  }, [smartMatchTarget]);
 
-    apiClient.fetchSmartEpgSuggestions(channel, activeMode).then((res) => {
-      if (cancelled) return;
-      setSuggestions(res.suggestions);
-      setPreviewSuggestionId(res.suggestions[0]?.suggestionId ?? null);
-      setCompareIds([
-        res.suggestions[0]?.suggestionId ?? null,
-        res.suggestions[1]?.suggestionId ?? null,
+  useEffect(() => {
+    if (!channel) return;
+    const controller = new AbortController();
+    setLoadingSuggestions(true);
+    apiClient.fetchSmartEpgSuggestions(channel, activeMode, '', controller.signal).then(({ suggestions }) => {
+      if (controller.signal.aborted) return;
+      setSuggestions(suggestions);
+      setPreviewSuggestionId(previous => previous ?? suggestions[0]?.suggestionId ?? null);
+      setCompareIds(previous => previous[0] || previous[1] ? previous : [
+        suggestions[0]?.suggestionId ?? null, suggestions[1]?.suggestionId ?? null,
       ]);
-      setLoadingSuggestions(false);
     }).catch(error => {
-      if (!cancelled) {
-        setLoadingSuggestions(false);
-        setSuggestions([]);
-        pushToast('Could not load EPG mappings', 'error', error.message);
-      }
+      if (!controller.signal.aborted) pushToast('Could not load EPG mappings', 'error', error.message);
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingSuggestions(false);
     });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [channel?.id, activeMode, lastCompletedEpg]);
+    return () => controller.abort();
+  }, [smartMatchTarget, channel?.id, activeMode, lastCompletedEpg, pushToast]);
 
   const currentConfig = useMemo(() => {
     if (!channel) return null;
@@ -459,7 +457,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               {/* Ranked Suggestions List */}
               <div className="lg:col-span-8 space-y-3">
-                {loadingSuggestions ? (
+                {loadingSuggestions && !suggestions.length ? (
                   <div className="py-12 text-center text-xs text-neutral-500">
                     Evaluating feed identity, country, regional compatibility, and schedule availability…
                   </div>

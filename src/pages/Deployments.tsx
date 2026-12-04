@@ -61,6 +61,7 @@ export const Deployments: React.FC = () => {
   } = useApp();
 
   // Wizard State (4 Steps)
+  const [savingDeployment, setSavingDeployment] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4>(1);
   const [editingDepId, setEditingDepId] = useState<string | null>(null);
@@ -157,9 +158,11 @@ export const Deployments: React.FC = () => {
     }
   };
 
-  const handleFinalizeDeploy = () => {
+  const handleFinalizeDeploy = async () => {
+    if (savingDeployment) return;
+    setSavingDeployment(true);
     if (editingDepId) {
-      updateDeployment(editingDepId, {
+      const saved = await updateDeployment(editingDepId, {
         name: depName.trim() || 'Untitled Deployment',
         autoStreamUpdates,
         autoEpgUpdates,
@@ -169,12 +172,14 @@ export const Deployments: React.FC = () => {
         accessTokenEnabled,
         accessToken,
       });
+      setSavingDeployment(false);
+      if (!saved) return;
       setWizardOpen(false);
       setEditingDepId(null);
       return;
     }
 
-    createDeployment({
+    const saved = await createDeployment({
       playlistId: selectedPlaylistId,
       name: depName.trim() || 'Untitled Deployment',
       slug: slugify(depSlug || depName),
@@ -186,7 +191,8 @@ export const Deployments: React.FC = () => {
       accessTokenEnabled,
       accessToken,
     });
-    setWizardOpen(false);
+    setSavingDeployment(false);
+    if (saved) setWizardOpen(false);
   };
 
   const handleCopyUrl = async (key: string, url: string) => {
@@ -895,6 +901,7 @@ export const Deployments: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleFinalizeDeploy}
+                  disabled={savingDeployment}
                   className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
                 >
                   <Rocket className="w-3.5 h-3.5" />
