@@ -12,7 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import Literal
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import bulk_epg, discovery, engine, schedules, security
+from . import bulk_epg, discovery, engine, schedules, security, store
 from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, discovery_signature,
                    discovery_summary, enqueue, pause_discovery, record_probe,
                    resume_discovery, selected_stream, update)
@@ -37,12 +37,44 @@ PROBE_SLOTS = BoundedSemaphore(4)
 BULK_TEST_SLOT = BoundedSemaphore(1)
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 LOG = logging.getLogger(__name__)
+_STATE_CACHE_LOCK = Lock()
+_STATE_CACHE = None
+_STATE_CACHE_SECONDS = 5
+
+
+def state_signature(db):
+    """Cheap invalidation marker for the expensive workspace snapshot."""
+    workspace = discovery._workspace_signature(db)
+    row = db.execute("""
+        SELECT
+          (SELECT COUNT(*) FROM documents WHERE kind='deployment'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='deployment'),
+          (SELECT COALESCE(MAX(json_extract(body,'$.updatedAt')),'') FROM documents
+             WHERE kind='deployment'),
+          (SELECT COUNT(*) FROM documents WHERE kind='settings'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='settings'),
+          (SELECT COUNT(*) FROM documents WHERE kind='epg_verified_alias'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='epg_verified_alias'),
+          (SELECT COALESCE(MAX(json_extract(body,'$.verifiedAt')),'') FROM documents
+             WHERE kind='epg_verified_alias'),
+          (SELECT COUNT(*) FROM catalog)
+    """).fetchone()
+    return (*workspace, *row)
 
 
 @asynccontextmanager
 async def lifespan(_):
+    global _STATE_CACHE
     initialize()
-    if not security.admin_credentials()[1]:
+    _STATE_CACHE = None
+    username, password = security.admin_credentials()
+    policy_error = security.password_policy_error(username, password)
+    if policy_error:
+        raise RuntimeError(policy_error)
+    if password and len(password) < security.password_min_length():
+        LOG.warning("ADMIN_PASSWORD is shorter than %s characters. Use a longer unique "
+                    "password before exposing the service.", security.password_min_length())
+    if not password:
         LOG.warning("ADMIN_PASSWORD is not set: the management interface accepts "
                     "unauthenticated requests from private network addresses only.")
     yield
@@ -172,9 +204,18 @@ def activity():
 
 @app.get(API + "/state")
 def state(include_activity: bool = True):
+    global _STATE_CACHE
     start = engine.now()
     with database() as db:
         db.execute("BEGIN")
+        cache_key = None
+        if not include_activity:
+            cache_key = (str(store.DATA), state_signature(db),
+                         start.replace(second=0, microsecond=0))
+            with _STATE_CACHE_LOCK:
+                cached = _STATE_CACHE
+            if cached and cached[0] == cache_key and cached[1] > time.monotonic():
+                return cached[2]
         playlists = collect(db, "playlist")
         channels = {}
         channel_assessments = {}
@@ -270,13 +311,19 @@ def state(include_activity: bool = True):
         catalog_total = db.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
         provider_refresh = db.execute("SELECT MAX(successful) FROM epg_bulk_sources WHERE generation IS NOT NULL").fetchone()[0]
         auth_username, auth_password = security.admin_credentials()
-        return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
-                    settings={**(get(db, "settings", "user") or {}),
-                              "authEnabled": bool(auth_password),
-                              "authUsername": auth_username},
-                    programmesByChannel=programme_map, epgCoverage=coverage, lastBulkEpgRefresh=provider_refresh,
-                    catalog=get(db, "settings", "catalog"), catalogTotal=catalog_total,
-                    **(activity_snapshot(db) if include_activity else {}))
+        response = dict(channels=list(channels.values()), playlists=playlists,
+                        deployments=collect(db, "deployment"),
+                        settings={**(get(db, "settings", "user") or {}),
+                                  "authEnabled": bool(auth_password),
+                                  "authUsername": auth_username},
+                        programmesByChannel=programme_map, epgCoverage=coverage,
+                        lastBulkEpgRefresh=provider_refresh,
+                        catalog=get(db, "settings", "catalog"), catalogTotal=catalog_total,
+                        **(activity_snapshot(db) if include_activity else {}))
+        if cache_key:
+            with _STATE_CACHE_LOCK:
+                _STATE_CACHE = (cache_key, time.monotonic() + _STATE_CACHE_SECONDS, response)
+        return response
 
 
 def catalog_query(db, countries="", q="", category="All", language="All", scope="All",

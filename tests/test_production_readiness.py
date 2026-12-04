@@ -59,6 +59,7 @@ class Workspace(unittest.TestCase):
         with store.database() as db:
             db.execute("INSERT OR REPLACE INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
                        (feed, country, name, country, json.dumps(value)))
+            store.index_catalog_row(db, value)
         return value
 
 
@@ -121,6 +122,39 @@ class InternationalTests(Workspace):
         self.assertEqual(discovery.classification({}, start, {"scheduleAvailable": True,
                                                               "providerId": "bulk:x"}), "expired")
         self.assertEqual(discovery.classification({}, start), "missing")
+
+    def test_custom_xmltv_url_and_unicode_outputs(self):
+        feed = self.channel("CustomURL.de@SD", "Zürich Aktuell", "DE")
+        now = engine.now()
+        xml = (f'<tv><channel id="custom-de"><display-name>Zürich</display-name></channel>'
+               f'<programme channel="custom-de" start="{(now - timedelta(minutes=30)).strftime("%Y%m%d%H%M%S %z")}" '
+               f'stop="{(now + timedelta(hours=2)).strftime("%Y%m%d%H%M%S %z")}">'
+               f'<title>Nachrichten für Zürich</title></programme></tv>').encode()
+        with patch("backend.schedules.download", return_value=xml):
+            candidate = self.client.post(f"/api/v1/epg/custom/{feed['id']}", json={
+                "url": "https://epg.example.org/worldwide.xml",
+                "xmltvId": "custom-de", "name": "Worldwide XMLTV"}).json()
+        self.assertEqual(candidate["providerName"], "Worldwide XMLTV")
+        self.assertEqual(candidate["programmes"][0]["title"], "Nachrichten für Zürich")
+        item = self.client.post("/api/v1/import", json={"name": "Unicode", "text":
+            '#EXTM3U\n#EXTINF:-1 tvg-id="custom-de" group-title="Deutschland / Nachrichten",'
+            'Zürich Aktuell\nhttps://stream.example.org/zurich.m3u8\n'}).json()["items"][0]
+        playlist = item
+        playlist["channelId"] = feed["id"]
+        playlist["epgOverride"] = {"customXmltvUrl": candidate["customXmltvUrl"],
+                                   "exactXmltvId": "custom-de", "approved": True, "locked": True}
+        # The renderer must preserve Unicode in both outputs without inventing data.
+        with store.database() as db:
+            from backend.playlist import render
+            ch = store.channel(db, feed["id"])
+            guide, _, _ = schedules.selected(
+                db, ch, playlist, "automatic", now, schedules.window(now, 3))
+            m3u, gz = render([(playlist, ch, "unicode-1",
+                               ch["streams"][0], guide)], "", "", [], [], "category")
+        self.assertIn("Zürich Aktuell", m3u)
+        xmltv = ET.fromstring(schedules.unpack(gz))
+        self.assertIn("Nachrichten für Zürich",
+                      [node.findtext("title") for node in xmltv.findall("programme")])
 
     def test_worldwide_bulk_xmltv_keeps_unicode_and_does_not_invent_data(self):
         now = engine.now()
@@ -195,6 +229,54 @@ class SecurityTests(Workspace):
                 good = {"Authorization": "Basic " + base64.b64encode(b"admin:file-secret").decode()}
                 self.assertEqual(self.client.get("/api/v1/state", headers=good).status_code, 200)
         os.environ.pop("ADMIN_PASSWORD_FILE", None)
+
+    def test_management_routes_require_authentication(self):
+        with patch.dict(os.environ, {"ADMIN_PASSWORD": "a-strong-release-password"}, clear=False):
+            for path in ("/", "/api/v1/state", "/api/v1/catalog", "/api/v1/settings",
+                         "/api/v1/epg/sources", "/api/v1/jobs", "/api/v1/playlists/missing",
+                         "/api/v1/deployments/missing", "/api/v1/backup"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(self.client.get("/healthz").status_code, 200)
+
+    def test_reverse_proxy_origin_and_hsts(self):
+        headers = {"Authorization": "Basic " + base64.b64encode(
+            b"admin:a-strong-release-password").decode(),
+            "Origin": "https://iptv.example", "Host": "iptv.example",
+            "X-Forwarded-Proto": "https"}
+        with patch.dict(os.environ, {"ADMIN_PASSWORD": "a-strong-release-password"}, clear=False):
+            response = self.client.put("/api/v1/settings", json={"theme": "dark"}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Strict-Transport-Security"],
+                         "max-age=31536000; includeSubDomains")
+
+    def test_password_policy_and_required_startup(self):
+        with patch.dict(os.environ, {"REQUIRE_ADMIN_PASSWORD": "true", "MIN_ADMIN_PASSWORD_LENGTH": "12"},
+                        clear=False):
+            self.assertIn("required", security.password_policy_error("admin", ""))
+            self.assertIn("12", security.password_policy_error("admin", "short"))
+            self.assertIn("default", security.password_policy_error("admin", "password"))
+            self.assertIsNone(security.password_policy_error("admin", "a-strong-release-password"))
+            from backend import api
+            with patch.dict(os.environ, {"ADMIN_PASSWORD": ""}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(api.lifespan(api.app).__aenter__())
+
+    def test_failed_source_does_not_log_credentials(self):
+        from backend import bulk_epg
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET next=?", (time.time() + 10000,))
+            db.execute("INSERT INTO epg_bulk_sources(id,url,body,next) VALUES(?,?,?,?)",
+                       ("secret-source", "https://example.org/epg.xml?token=super-secret",
+                        json.dumps({"name": "Secret", "countries": [], "enabled": True,
+                                    "intervalHours": 4, "priority": 1, "timeout": 20}), 0))
+        source = bulk_epg.claim()
+        self.assertEqual(source["id"], "secret-source")
+        with patch.object(bulk_epg, "download_file", side_effect=ValueError("offline")), \
+                self.assertLogs("backend.bulk_epg", level="WARNING") as logs:
+            self.assertFalse(bulk_epg.refresh(source))
+        self.assertNotIn("super-secret", "\n".join(logs.output))
+        self.assertNotIn("example.org/epg.xml", "\n".join(logs.output))
 
     def test_xmltv_upload_size_is_bounded(self):
         payload = base64.b64encode(b"x" * (16 * 1024 * 1024 + 1)).decode()

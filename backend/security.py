@@ -29,6 +29,34 @@ def allow_public_admin():
     return os.getenv("ADMIN_ALLOW_INSECURE_REMOTE", "").casefold() in {"1", "true", "yes", "on"}
 
 
+def require_admin_password():
+    return os.getenv("REQUIRE_ADMIN_PASSWORD", "").casefold() in {"1", "true", "yes", "on"}
+
+
+def password_min_length():
+    try:
+        return max(8, int(os.getenv("MIN_ADMIN_PASSWORD_LENGTH", "12")))
+    except ValueError:
+        return 12
+
+
+def password_policy_error(username, password):
+    """Return a human-readable policy failure, or None when acceptable."""
+    if not require_admin_password():
+        return None
+    if not password:
+        return ("ADMIN_PASSWORD is required because REQUIRE_ADMIN_PASSWORD is enabled. "
+                "Set ADMIN_PASSWORD or ADMIN_PASSWORD_FILE.")
+    if password.casefold() in {"admin", "password", "changeme", "iptv", "letmein"}:
+        return "ADMIN_PASSWORD is a well-known default; choose a unique password."
+    if username and password.casefold() == username.casefold():
+        return "ADMIN_PASSWORD must not equal ADMIN_USERNAME."
+    minimum = password_min_length()
+    if len(password) < minimum:
+        return f"ADMIN_PASSWORD must be at least {minimum} characters."
+    return None
+
+
 def valid_credentials(header, username, password):
     if not header.startswith("Basic "):
         return False
