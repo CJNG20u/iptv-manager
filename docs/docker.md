@@ -14,7 +14,7 @@
 git clone https://github.com/CJNG20u/iptv-manager.git
 cd iptv-manager
 cp .env.example .env
-# Edit .env and set ADMIN_PASSWORD
+# Edit .env: set ADMIN_PASSWORD and keep REQUIRE_ADMIN_PASSWORD=true
 docker compose up -d --build
 docker compose ps
 ```

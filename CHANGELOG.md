@@ -20,13 +20,43 @@
 
 ### Security
 
-- Public-address guard for an unauthenticated management interface.
+- Public-address guard for an unauthenticated management interface, including
+  requests arriving through an untrusted local reverse proxy.
 - `ADMIN_PASSWORD_FILE` and constant-time credential checks.
+- `REQUIRE_ADMIN_PASSWORD` production startup policy with minimum length and
+  well-known-password rejection.
 - Trusted-proxy handling, reverse-proxy-compatible same-origin checks.
 - Per-client write rate limiting, security headers and stricter upload bounds.
 - Non-root Docker runtime with dropped capabilities and no-new-privileges.
 - Updated FastAPI, Starlette and AnyIO pins to versions without known OSV
   advisories; CI audits Python and production npm dependencies.
+- Backup restore works with `PRAGMA trusted_schema=OFF`; XMLTV and SQLite
+  schema restrictions remain in place.
+
+### Reliability
+
+- Idempotent schema migrations that preserve existing rows.
+- Restore validates backups, accepts older core schemas, and runs migrations.
+- Backup snapshots are integrity-checked before download.
+- Atomic catalog refresh keeps the previous catalog on download failure.
+- Interrupted worker jobs are recovered as queued or paused without losing
+  discovery checkpoints.
+- State snapshot cache invalidates on playlist, deployment, settings, catalog,
+  channel and EPG changes.
+
+### Release validation
+
+- Added a 2 MB fixture built with the `main` 74e63c0 schema: 430 feeds,
+  381-channel playlist, second playlist, active and paused deployments, tokens,
+  release history, verified/locked EPG, 287 channel overrides, six job states
+  and a paused discovery checkpoint.
+- Upgrade, idempotency, restart, partial-migration recovery, integrity,
+  deployment URL/token/guide compatibility, backup/restore and old-image
+  rollback artifact tests.
+- Docker fresh-install, existing-install upgrade, restart, backup/restore,
+  non-root and worker-recovery checks.
+- 520-channel load validation and real-provider XMLTV checks documented in
+  `docs/release-validation.md`.
 
 ### Reliability
 

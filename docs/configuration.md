@@ -9,6 +9,8 @@ next to `compose.yaml`. Start from `.env.example`.
 | `ADMIN_PASSWORD` | empty | Management password. Required before public exposure. |
 | `ADMIN_PASSWORD_FILE` | empty | Read the password from a file (Docker secret). |
 | `ADMIN_ALLOW_INSECURE_REMOTE` | `false` | Allow unauthenticated management access from public addresses. Avoid. |
+| `REQUIRE_ADMIN_PASSWORD` | `false` | Refuse to start without a strong admin password. Set `true` for production. |
+| `MIN_ADMIN_PASSWORD_LENGTH` | `12` | Minimum length enforced when `REQUIRE_ADMIN_PASSWORD=true`. |
 | `PRIVATE_SOURCE_HOSTS` | empty | Comma-separated exact hostnames allowed to resolve to private addresses for trusted stream/XMLTV sources. |
 | `TRUSTED_PROXY_IPS` | empty | Comma-separated proxy peer addresses allowed to set `X-Forwarded-For`. |
 | `TRUSTED_ORIGINS` | empty | Extra exact origins allowed to send write requests. |

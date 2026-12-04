@@ -26,22 +26,30 @@ Check **Activity Logs** and `docker compose logs worker` after the upgrade.
 
 ## Rollback
 
-Code rollback:
+If the database was already migrated, restore the pre-upgrade backup **with the
+old application image**, never with the new image. The new restore command
+migrates the restored file to the new schema, which would put a newer schema in
+front of the old application.
 
 ```sh
+# 1. Stop the new containers.
+docker compose stop worker app
+
+# 2. Check out and build the previous release before restoring.
 git checkout <previous-tag-or-sha>
 docker compose build
-docker compose up -d
-```
 
-Database rollback is only needed if a new schema is incompatible with the old
-code. Restore the backup taken before the upgrade:
-
-```sh
-docker compose stop worker app
+# 3. Restore the old-schema backup using the old image's restore command.
 docker compose run --rm -T --no-deps app python -m backend.restore < backup.sqlite3
+
+# 4. Start the old application and verify the 381-channel playlist.
 docker compose up -d
+docker compose ps
 ```
+
+If no database migration occurred (or you only need a code rollback), restoring
+the backup is not required. Do not run the new image's restore command and then
+start the old image.
 
 Do not restore an old database over a running container. Do not use
 `docker compose down --volumes`; it destroys the `iptv-data` volume.

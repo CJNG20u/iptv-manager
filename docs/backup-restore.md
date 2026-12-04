@@ -42,6 +42,11 @@ is untouched. Keep a copy of the current database before restoring.
 
 Always take a backup before upgrading. See [upgrade.md](upgrade.md).
 
+If you are rolling back to an older application version, restore with the old
+image's restore command, not the new image's command. See
+[upgrade.md](upgrade.md#rollback). The new restore command migrates the file to
+the new schema, which must not be placed in front of an old application.
+
 ## What is not backed up
 
 The `grabber-cache` volume is a rebuildable upstream cache. It is not required

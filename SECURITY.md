@@ -22,7 +22,9 @@ Please allow a reasonable disclosure window before publishing details.
 
 - Set a long, unique `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_FILE`) before
   publishing the port. Without it the management API is restricted to private
-  network addresses, but it is still unauthenticated for those clients.
+  network addresses, but it is still unauthenticated for those clients. For
+  production, also set `REQUIRE_ADMIN_PASSWORD=true` so the container refuses
+  to start with a missing or weak password.
 - Keep the service behind HTTPS when it is reachable outside a trusted LAN.
   Caddy, Cloudflare Tunnel and other TLS-terminating proxies are supported.
 - Never set `ADMIN_ALLOW_INSECURE_REMOTE=true` on an internet-facing host
