@@ -12,11 +12,11 @@ benchmark. Baseline is commit `74e63c0` (the start of
 | Path | Baseline | After | Change |
 | --- | ---: | ---: | ---: |
 | Catalog country filter, 5 countries, page 1 | 24.6 ms | 17.7 ms | −28% |
-| Catalog Unicode search | 21.9 ms | 21.3 ms | −3% |
-| Catalog category filter | 105.1 ms | 54.1 ms | −49% |
-| Catalog ID resolution for 5 countries | 16.9 ms | 18.4 ms | noise (±2 ms) |
-| `/api/v1/state`, 381 channels with 72 h EPG | 797.6 ms | 377.4 ms | −53% |
-| Parse/select 10,000 XMLTV programmes | 96.8 ms | 22.0 ms | −77% |
+| Catalog Unicode search | 21.9 ms | 22.8 ms | noise (±1 ms) |
+| Catalog category filter | 105.1 ms | 54.7 ms | −48% |
+| Catalog ID resolution for 5 countries | 16.9 ms | 18.9 ms | noise (±2 ms) |
+| `/api/v1/state`, 381 channels with 72 h EPG | 797.6 ms | 351.4 ms | −56% |
+| Parse/select 10,000 XMLTV programmes | 96.8 ms | 21.9 ms | −77% |
 | Initial JavaScript bundle (gzip) | 155.3 kB | 82.6 kB | −47% |
 
 The initial bundle is measured by `npm run build`; pages and both large modals

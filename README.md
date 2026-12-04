@@ -59,7 +59,7 @@ The backend uses indexed country/region associations, precomputed Unicode
 search keys, memoized XMLTV parsing, WAL SQLite, bounded provider downloads and
 bounded stream-probe concurrency. On the synthetic benchmark in
 `scripts/benchmark.py` (20,000 feeds, 381-channel workspace, 72-hour guide),
-the workspace state read dropped from 798 ms to 377 ms and XMLTV parsing from
+the workspace state read dropped from 798 ms to 351 ms and XMLTV parsing from
 97 ms to 22 ms. See [docs/performance.md](docs/performance.md) for the full
 before/after table and methodology. These are micro-benchmarks, not guarantees
 for every provider or host.
