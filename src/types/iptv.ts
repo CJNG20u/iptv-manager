@@ -7,7 +7,8 @@ export type PageId =
   | 'logs'
   | 'settings';
 
-export type ThemeMode = 'dark' | 'light' | 'system';
+export type ThemeId = 'midnight' | 'emerald' | 'oled' | 'light';
+export type ThemeMode = ThemeId | 'dark' | 'system';
 
 export type ApiConnectionMode = 'backend';
 
@@ -443,7 +444,7 @@ export interface PlaylistEpgCoverage {
   playlistId: string;
   channelId: string;
   countryCode: string;
-  status: 'verified' | 'potential' | 'missing';
+  status: 'verified' | 'potential' | 'partial' | 'missing';
   classification?: EpgClassification;
   providerId?: string | null;
   providerName?: string | null;
