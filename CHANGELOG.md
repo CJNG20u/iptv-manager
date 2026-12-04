@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — installable PWA dashboard
+
+- Added a root-scoped web manifest with IPTV Manager branding, 192/512 and
+  maskable icons, standalone display, app shortcuts and theme colors.
+- Added a versioned service worker with an offline shell, static-asset cache,
+  network-only handling for APIs, playlists, guides, streams and authenticated
+  requests, and safe cache cleanup.
+- Added in-app install and update affordances, hash deep links, safe-area
+  spacing and standalone navigation support.
+- Added PWA manifest, service-worker, icon, offline-shell, cache-policy,
+  installability, deep-link and deployment-URL regression tests.
+- Documented HTTPS/Caddy requirements and Android/desktop installation.
+
 ## Unreleased — premium UI and multi-theme system
 
 - Added a token-based design system with Midnight Purple, Emerald Dark, OLED

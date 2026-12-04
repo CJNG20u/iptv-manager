@@ -13,6 +13,7 @@ import { useLiveRefresh } from '../services/useLiveRefresh';
 import { usePreference } from '../services/preferences';
 import { slugify } from '../services/playlistSerializer';
 import { resolvePlaylistItemEpgConfig } from '../services/smartEpgMatcher';
+import { hashForPage, pageFromHash } from '../services/navigation';
 import { applyTheme, persistTheme, resolveInitialTheme } from '../services/theme';
 import type { CountryInfo } from '../types/iptv';
 import {
@@ -251,7 +252,30 @@ function upsert<T extends { id: string }>(rows: T[], value: T): T[] {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [activePage, setActivePage] = usePreference<PageId>('active-page', 'dashboard', true);
+  const [storedPage, setStoredPage] = usePreference<PageId>('active-page', 'dashboard', true);
+  const [activePage, setActivePageState] = useState<PageId>(() => pageFromHash(window.location.hash) ?? storedPage);
+  const setActivePage = useCallback((page: PageId) => {
+    setActivePageState(page);
+    setStoredPage(page);
+    if (window.location.hash !== hashForPage(page)) {
+      window.history.pushState(null, '', hashForPage(page));
+    }
+  }, [setStoredPage]);
+  useEffect(() => {
+    const sync = () => {
+      const page = pageFromHash(window.location.hash);
+      if (page) setActivePageState(page);
+    };
+    window.addEventListener('popstate', sync);
+    window.addEventListener('hashchange', sync);
+    return () => {
+      window.removeEventListener('popstate', sync);
+      window.removeEventListener('hashchange', sync);
+    };
+  }, []);
+  useEffect(() => {
+    if (!window.location.hash) window.history.replaceState(null, '', hashForPage(activePage));
+  }, [activePage]);
   const [theme, setThemeState] = useState<ThemeId>(() => resolveInitialTheme());
   const setTheme = useCallback((next: ThemeId) => setThemeState(next), []);
   useEffect(() => {

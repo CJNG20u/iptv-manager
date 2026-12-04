@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Compass,
+  Download,
   LayoutDashboard,
   ListVideo,
   Menu,
@@ -12,10 +13,12 @@ import {
   Radio,
   Rocket,
   Settings as SettingsIcon,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PAGE_NAVIGATION, PAGE_TITLES } from '../services/navigation';
+import { usePwa } from '../services/pwa';
 import { THEMES, nextTheme } from '../services/theme';
 import { PageId } from '../types/iptv';
 
@@ -43,7 +46,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     dismissToast,
     playlists,
     deployments,
+    pushToast,
   } = useApp();
+  const { updateReady, applyUpdate, installAvailable, promptInstall, offline } = usePwa();
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -54,6 +59,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const handleNavClick = (id: PageId) => {
     setActivePage(id);
     setMobileMenuOpen(false);
+  };
+
+  const handleInstall = async () => {
+    if (await promptInstall()) {
+      pushToast('IPTV Manager installed', 'success', 'Launch it from your home screen or app launcher.');
+    }
   };
 
   const renderSidebarContent = (isMobile = false) => {
@@ -231,6 +242,17 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {offline && (
+              <span className="hidden items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[10px] font-semibold text-[var(--warning)] sm:inline-flex" role="status">
+                <WifiOff className="h-3.5 w-3.5" /> Offline
+              </span>
+            )}
+            {installAvailable && (
+              <button onClick={handleInstall} className="btn-secondary px-2.5 py-2" aria-label="Install IPTV Manager app">
+                <Download className="h-4 w-4 text-[var(--secondary)]" />
+                <span className="hidden text-[11px] md:inline">Install app</span>
+              </button>
+            )}
             <button
               onClick={() => setTheme(nextTheme(theme))}
               className="btn-secondary px-2.5 py-2"
@@ -256,10 +278,22 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1500px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+        <main className="safe-page-bottom mx-auto w-full max-w-[1500px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           {children}
         </main>
       </div>
+
+      {updateReady && (
+        <div className="premium-enter fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-4 z-50 w-[min(92vw,26rem)] sm:left-6" role="status" aria-live="polite">
+          <div className="premium-dialog flex items-start justify-between gap-3 p-4">
+            <div>
+              <p className="text-sm font-semibold text-[var(--text)]">Update available</p>
+              <p className="mt-0.5 text-xs text-[var(--muted)]">A new IPTV Manager version is ready. Reload to apply it safely.</p>
+            </div>
+            <button onClick={() => void applyUpdate()} className="btn-primary shrink-0 px-3 py-1.5 text-[11px]">Reload</button>
+          </div>
+        </div>
+      )}
 
       {toasts.length > 0 && (
         <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2 px-4 sm:px-0" aria-live="polite">
