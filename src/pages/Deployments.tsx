@@ -23,6 +23,7 @@ import { formatRelativeTime } from '../components/ChannelVisuals';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { QrCodeModal } from '../components/QrCodeModal';
 import { useApp } from '../context/AppContext';
+import { copyText } from '../services/clipboard';
 import { apiClient } from '../services/apiClient';
 import {
   buildDeploymentUrls,
@@ -188,8 +189,13 @@ export const Deployments: React.FC = () => {
     setWizardOpen(false);
   };
 
-  const handleCopyUrl = (key: string, url: string) => {
-    navigator.clipboard?.writeText(url);
+  const handleCopyUrl = async (key: string, url: string) => {
+    try {
+      await copyText(url);
+    } catch (error) {
+      pushToast('Could not copy the URL', 'error', String(error));
+      return;
+    }
     setCopiedUrlKey(key);
     pushToast('Permanent URL copied to clipboard', 'success');
     window.setTimeout(() => setCopiedUrlKey(null), 1800);

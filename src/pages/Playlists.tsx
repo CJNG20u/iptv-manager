@@ -105,8 +105,9 @@ export const Playlists: React.FC = () => {
     customName: string;
     customGroup: string;
     customLogoText: string;
+    customLogoUrl: string;
     customLogoAccent: string;
-  }>({ customName: '', customGroup: '', customLogoText: '', customLogoAccent: '#10B981' });
+  }>({ customName: '', customGroup: '', customLogoText: '', customLogoUrl: '', customLogoAccent: '#10B981' });
 
   const [bulkGroupInput, setBulkGroupInput] = useState('');
   const [bulkGroupOpen, setBulkGroupOpen] = useState(false);
@@ -300,12 +301,17 @@ export const Playlists: React.FC = () => {
       customName: item.customName ?? ch?.name ?? '',
       customGroup: item.customGroup ?? ch?.category ?? '',
       customLogoText: item.customLogoText ?? ch?.logoText ?? '',
+      customLogoUrl: item.customLogoUrl ?? '',
       customLogoAccent: item.customLogoAccent ?? ch?.logoAccent ?? '#10B981',
     });
   };
 
   const saveInlineEdit = (itemId: string) => {
     if (!activePlaylist) return;
+    if (editItemDraft.customLogoUrl.trim() && !/^https?:\/\//i.test(editItemDraft.customLogoUrl.trim())) {
+      pushToast('Enter an HTTP or HTTPS logo URL', 'error');
+      return;
+    }
     const next = sortedItems.map((i) =>
       i.itemId === itemId
         ? {
@@ -314,6 +320,7 @@ export const Playlists: React.FC = () => {
             customGroup: editItemDraft.customGroup.trim() || undefined,
             customLogoText: editItemDraft.customLogoText.trim().slice(0, 5) || undefined,
             customLogoAccent: editItemDraft.customLogoAccent,
+            customLogoUrl: editItemDraft.customLogoUrl.trim() || undefined,
           }
         : i
     );
@@ -876,6 +883,14 @@ export const Playlists: React.FC = () => {
                                   setEditItemDraft((d) => ({ ...d, customGroup: e.target.value }))
                                 }
                                 placeholder="Custom group/category"
+                                className="w-36 px-2.5 py-1 text-xs rounded bg-neutral-50 dark:bg-[#111315] border border-neutral-300 dark:border-[#343C46]"
+                              />
+                              <input
+                                type="url"
+                                value={editItemDraft.customLogoUrl}
+                                onChange={event => setEditItemDraft(draft => ({ ...draft, customLogoUrl: event.target.value }))}
+                                placeholder="Logo URL"
+                                aria-label="Logo URL"
                                 className="w-36 px-2.5 py-1 text-xs rounded bg-neutral-50 dark:bg-[#111315] border border-neutral-300 dark:border-[#343C46]"
                               />
                               <button
