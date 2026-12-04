@@ -604,6 +604,19 @@
 .dark [class~="dark:divide-[#2D333B]"] > :not(:last-child) { border-color: var(--border) !important; }
 .dark [class~="dark:text-[#ECEFF2]"] { color: var(--text) !important; }
 
+/* The neutral palette is shared by background and text utilities, so text
+   shades need explicit semantic overrides after the palette remap. */
+.dark [class~="dark:text-neutral-100"],
+.dark [class~="dark:text-neutral-200"] { color: var(--text) !important; }
+.dark [class~="dark:text-neutral-300"],
+.dark [class~="dark:text-neutral-700"],
+.dark [class~="dark:text-neutral-800"] { color: var(--text-secondary) !important; }
+.dark [class~="dark:text-neutral-400"],
+.dark [class~="dark:text-neutral-500"],
+.dark [class~="dark:text-neutral-600"] { color: var(--muted) !important; }
+.dark [class~="dark:text-neutral-900"],
+.dark [class~="dark:text-neutral-950"] { color: var(--text) !important; }
+
 /* Light surfaces used outside dark variants. */
 [class~="bg-[#F8F9FA]"] { background-color: var(--bg) !important; }
 [class~="bg-[#F8F9FA]/95"] { background-color: color-mix(in srgb, var(--bg) 95%, transparent) !important; }

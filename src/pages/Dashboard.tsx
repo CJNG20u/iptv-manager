@@ -49,7 +49,7 @@ const MetricCard: React.FC<{
     <div className="metric-card p-5" style={{ '--metric-glow': glow } as React.CSSProperties}>
       <div className="relative z-10 flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.09em] text-[var(--muted)]">{label}</p>
+          <p className="text-[10px] font-semibold uppercase leading-4 tracking-[0.075em] text-[var(--muted)]">{label}</p>
           <p className="mt-2 font-display font-mono text-2xl font-bold tabular-nums text-[var(--text)]">{value}</p>
         </div>
         <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${iconClass}`}>

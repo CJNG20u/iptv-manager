@@ -82,6 +82,12 @@ badges, tables, forms and dialogs. The selection is stored in browser
 `localStorage`, restored before first paint to avoid a theme flash, and
 respects reduced-motion and increased-contrast preferences.
 
+Theme screenshots: [Midnight Purple](docs/screenshots/dashboard-midnight.png) ·
+[Emerald Dark](docs/screenshots/dashboard-emerald.png) ·
+[OLED Black](docs/screenshots/dashboard-oled.png) ·
+[Light Mode](docs/screenshots/dashboard-light.png) ·
+[Settings](docs/screenshots/settings-midnight.png).
+
 ## Architecture
 
 FastAPI serves the existing React interface and API on port 8080. A separate worker processes the persistent SQLite job queue. The `iptv-data` volume contains the database, catalog, provider schedules and versioned release artifacts. The `grabber-cache` volume holds the pinned IPTV-org grabber's cache. Both containers restart automatically. The public health check is `/healthz`.
