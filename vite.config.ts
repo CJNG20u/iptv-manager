@@ -39,7 +39,15 @@ export default defineConfig(() => {
           const swPath = path.resolve(distDir, 'sw.js');
           const indexPath = path.resolve(distDir, 'index.html');
           if (!fs.existsSync(swPath) || !fs.existsSync(indexPath)) return;
-          const digest = createHash('sha256').update(fs.readFileSync(indexPath)).digest('hex').slice(0, 12);
+          const inputs = [indexPath, path.resolve(distDir, 'manifest.webmanifest'),
+            path.resolve(distDir, 'offline.html')];
+          const iconDir = path.resolve(distDir, 'pwa');
+          if (fs.existsSync(iconDir)) {
+            inputs.push(...fs.readdirSync(iconDir).sort().map(name => path.resolve(iconDir, name)));
+          }
+          const hash = createHash('sha256');
+          for (const file of inputs) if (fs.existsSync(file)) hash.update(fs.readFileSync(file));
+          const digest = hash.digest('hex').slice(0, 12);
           const source = fs.readFileSync(swPath, 'utf8');
           fs.writeFileSync(swPath, source.replaceAll('__PWA_VERSION__', digest));
         },
