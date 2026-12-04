@@ -382,9 +382,9 @@ def _where(db, filters):
         clauses.append("json_extract(COALESCE(d.body,c.body), '$.streamStatus')=?")
         values.append(f["stream_status"])
     if f["category"] != "All":
-        clauses.append("(COALESCE(NULLIF(c.category,''), json_extract(c.body,'$.category'))=? OR EXISTS "
-                       "(SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
-        values.extend([f["category"], f["category"]])
+        clauses.append("(c.category=? OR (c.category='' AND json_extract(c.body,'$.category')=?) "
+                       "OR EXISTS (SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
+        values.extend([f["category"], f["category"], f["category"]])
     if f["language"] != "All":
         clauses.append("instr(COALESCE(NULLIF(c.language,''), json_extract(c.body,'$.language')),?)>0")
         values.append(f["language"])

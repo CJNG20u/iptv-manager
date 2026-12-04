@@ -83,6 +83,7 @@ class BulkTests(unittest.TestCase):
         with store.database() as db:
             db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
                        (feed["id"], "MX", "Example", "MX", json.dumps(feed)))
+            store.index_catalog_row(db, feed)
             for kind in ("channel_discovery", "find_working_channels"):
                 self.assertEqual(discovery.scope(db, {"countries": ["MX"]}, kind)["eligibleIds"], [feed["id"]])
             cached, provider, _ = schedules.selected(db, feed, {}, "automatic", now, end)
@@ -249,6 +250,7 @@ class BulkTests(unittest.TestCase):
                               feed="SD", feedCountry={"code": "MX"}, **fields)
             db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
                        (feed, "MX", name, "MX", json.dumps(ch)))
+            store.index_catalog_row(db, ch)
             return ch
         with store.database() as db:
             db.execute("UPDATE epg_bulk_sources SET generation='fixture' WHERE id='iptv-epg-mx'")
@@ -363,6 +365,7 @@ class BulkTests(unittest.TestCase):
             db.execute("UPDATE epg_bulk_sources SET generation='adn-guide' WHERE id='iptv-epg-mx'")
             db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
                        (feed_id, "MX", "ADN40", "MX", json.dumps(feed)))
+            store.index_catalog_row(db, feed)
             store.put(db, "playlist", playlist)
             store.put(db, "deployment", deployment)
 
@@ -424,8 +427,10 @@ class BulkTests(unittest.TestCase):
             return make_channel(cid, cid, [stream("https://example.org/live")], feedCountry={"code": "MX"})
         with store.database() as db:
             for cid in ("Playlist.mx@SD", "Healthy.mx@SD", "Found.mx@SD", "Browse.mx@SD"):
+                value = feed(cid)
                 db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
-                           (cid, "MX", cid, "MX", json.dumps(feed(cid))))
+                           (cid, "MX", cid, "MX", json.dumps(value)))
+                store.index_catalog_row(db, value)
             store.put(db, "playlist", dict(id="playlist", items=[dict(itemId="p", channelId="Playlist.mx@SD")]))
             store.put(db, "channel", {**feed("Healthy.mx@SD"), "streamStatus": "verified"})
             store.put(db, "discovery", dict(id="saved", results={"Found.mx@SD": {"epgVerified": True}}))

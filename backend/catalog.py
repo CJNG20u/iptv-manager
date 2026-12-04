@@ -92,6 +92,7 @@ def refresh(cancelled=None):
     logos = {(row["channel"], row["feed"]): row["url"] for row in data["logos"] if row["in_use"]}
     mapped = discovery.potential_feed_ids()
     streams = defaultdict(dict)
+    country_rows, region_rows = [], []
     for row in data["streams"]:
         if not row["channel"] or not row["feed"] or urlsplit(row["url"]).scheme not in {"http", "https"}:
             continue
@@ -127,13 +128,19 @@ def refresh(cancelled=None):
                       int(not feed_codes), int(value["id"] in mapped), json.dumps(value),
                       search_text(value["name"], value["id"]), value["category"],
                       value["language"], value["scope"], value["resolution"]))
+        country_rows.extend((value["id"], code) for code in feed_codes)
+        region_rows.extend((value["id"], area[2:]) for area in areas if area.startswith("r/"))
     cancellation.check(cancelled)
     with database() as db:
         db.execute("DELETE FROM catalog")
+        db.execute("DELETE FROM catalog_countries")
+        db.execute("DELETE FROM catalog_regions")
         db.executemany("INSERT INTO catalog "
                        "(id,country,name,feed_countries,feed_international,epg_mapped,body,"
                        "search_name,category,language,scope,resolution) "
                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        db.executemany("INSERT OR IGNORE INTO catalog_countries VALUES (?,?)", country_rows)
+        db.executemany("INSERT OR IGNORE INTO catalog_regions VALUES (?,?)", region_rows)
         put(db, "settings", {"refreshed": timestamp(), "countries": data["countries"],
                             "categories": data["categories"], "languages": data["languages"],
                             "regions": data["regions"], "schemaVersion": 4}, "catalog")

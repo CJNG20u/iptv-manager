@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS catalog_regions (
 """
 
 INDEX_SCHEMA = """
+DROP TRIGGER IF EXISTS catalog_countries_insert;
+DROP TRIGGER IF EXISTS catalog_countries_update;
+DROP TRIGGER IF EXISTS catalog_countries_delete;
+DROP INDEX IF EXISTS catalog_category_expr;
+DROP INDEX IF EXISTS catalog_scope_expr;
 CREATE INDEX IF NOT EXISTS catalog_name ON catalog(name, id);
 CREATE INDEX IF NOT EXISTS catalog_country_name ON catalog(country, name, id);
 CREATE INDEX IF NOT EXISTS catalog_feed_countries ON catalog(feed_countries);
@@ -49,35 +54,8 @@ CREATE INDEX IF NOT EXISTS catalog_epg_mapped ON catalog(epg_mapped, feed_intern
 CREATE INDEX IF NOT EXISTS catalog_category_name ON catalog(category, name, id);
 CREATE INDEX IF NOT EXISTS catalog_language_name ON catalog(language, name, id);
 CREATE INDEX IF NOT EXISTS catalog_scope_name ON catalog(scope, name, id);
-CREATE INDEX IF NOT EXISTS catalog_category_expr ON catalog(
-    COALESCE(NULLIF(category, ''), json_extract(body, '$.category')), name, id);
-CREATE INDEX IF NOT EXISTS catalog_scope_expr ON catalog(
-    COALESCE(NULLIF(scope, ''), json_extract(body, '$.scope')), name, id);
 CREATE INDEX IF NOT EXISTS catalog_countries_country ON catalog_countries(country, feed_id);
 CREATE INDEX IF NOT EXISTS catalog_regions_region ON catalog_regions(region, feed_id);
-CREATE TRIGGER IF NOT EXISTS catalog_countries_insert AFTER INSERT ON catalog BEGIN
-    DELETE FROM catalog_countries WHERE feed_id = NEW.id;
-    DELETE FROM catalog_regions WHERE feed_id = NEW.id;
-    INSERT OR IGNORE INTO catalog_countries(feed_id, country)
-        SELECT NEW.id, value FROM json_each(
-            '["' || replace(NEW.feed_countries, ',', '","') || '"]') WHERE value <> '';
-    INSERT OR IGNORE INTO catalog_regions(feed_id, region)
-        SELECT NEW.id, value FROM json_each(NEW.body, '$.feed.regionCodes') WHERE value IS NOT NULL;
-END;
-CREATE TRIGGER IF NOT EXISTS catalog_countries_update AFTER UPDATE OF feed_countries, body ON catalog
-WHEN NEW.feed_countries <> OLD.feed_countries OR NEW.body <> OLD.body BEGIN
-    DELETE FROM catalog_countries WHERE feed_id = NEW.id;
-    DELETE FROM catalog_regions WHERE feed_id = NEW.id;
-    INSERT OR IGNORE INTO catalog_countries(feed_id, country)
-        SELECT NEW.id, value FROM json_each(
-            '["' || replace(NEW.feed_countries, ',', '","') || '"]') WHERE value <> '';
-    INSERT OR IGNORE INTO catalog_regions(feed_id, region)
-        SELECT NEW.id, value FROM json_each(NEW.body, '$.feed.regionCodes') WHERE value IS NOT NULL;
-END;
-CREATE TRIGGER IF NOT EXISTS catalog_countries_delete AFTER DELETE ON catalog BEGIN
-    DELETE FROM catalog_countries WHERE feed_id = OLD.id;
-    DELETE FROM catalog_regions WHERE feed_id = OLD.id;
-END;
 """
 
 LEGACY_COLUMNS = {
@@ -180,6 +158,23 @@ def initialize():
 def put(db, kind, value, key=None):
     db.execute("INSERT OR REPLACE INTO documents VALUES (?,?,?)",
                (kind, key or value["id"], json.dumps(value)))
+
+
+def index_catalog_row(db, value):
+    """Refresh derived catalog columns/associations after a direct test insert."""
+    feed_id = value["id"]
+    metadata = value.get("feed") or {}
+    db.execute("UPDATE catalog SET search_name=?, category=?, language=?, scope=?, resolution=? "
+               "WHERE id=?",
+               (search_text(value.get("name"), feed_id), value.get("category") or "",
+                value.get("language") or "", value.get("scope") or "",
+                value.get("resolution") or "", feed_id))
+    db.execute("DELETE FROM catalog_countries WHERE feed_id=?", (feed_id,))
+    db.execute("DELETE FROM catalog_regions WHERE feed_id=?", (feed_id,))
+    db.executemany("INSERT OR IGNORE INTO catalog_countries VALUES (?,?)",
+                   [(feed_id, code) for code in (metadata.get("countryCodes") or []) if code])
+    db.executemany("INSERT OR IGNORE INTO catalog_regions VALUES (?,?)",
+                   [(feed_id, code) for code in (metadata.get("regionCodes") or []) if code])
 
 
 def get(db, kind, key):
