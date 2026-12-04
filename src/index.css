@@ -622,6 +622,11 @@
 [class~="bg-[#F8F9FA]/95"] { background-color: color-mix(in srgb, var(--bg) 95%, transparent) !important; }
 [class~="text-[#111315]"] { color: var(--text) !important; }
 
+
+.safe-page-bottom {
+  padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+}
+
 /* Scrollbars and reduced motion. */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }

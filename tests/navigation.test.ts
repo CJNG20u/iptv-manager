@@ -11,3 +11,14 @@ test('all workspace navigation entries remain present and ordered', () => {
   ]);
   for (const item of PAGE_NAVIGATION) assert.equal(PAGE_TITLES[item.id], item.label);
 });
+
+import { hashForPage, pageFromHash } from '../src/services/navigation.ts';
+
+test('PWA deep links map to valid pages and invalid hashes fall back safely', () => {
+  assert.equal(pageFromHash('#/dashboard'), 'dashboard');
+  assert.equal(pageFromHash('#/playlists'), 'playlists');
+  assert.equal(pageFromHash('#/deployments'), 'deployments');
+  assert.equal(pageFromHash('#/not-a-page'), null);
+  assert.equal(pageFromHash(''), null);
+  assert.equal(hashForPage('settings'), '#/settings');
+});
