@@ -174,7 +174,7 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
   const pageCount = Math.ceil(totalResults / 100);
 
   return (
-    <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
+    <section className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden">
       <div className="px-5 py-4 border-b border-neutral-200 dark:border-[#242930] flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">

@@ -46,7 +46,7 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ open, label, url, onCl
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-sm rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
+      <div className="w-full max-w-sm premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
         <div className="flex items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">

@@ -1,14 +1,15 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-theme="midnight">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Free IPTV EPG Manager</title>
+    <title>IPTV Manager — EPG Control Center</title>
+    <meta name="theme-color" content="#080B1A" id="theme-color" />
     <meta
       name="description"
       content="Self-hosted web application to discover publicly available IPTV channels, match verified EPG schedules, build custom playlists, and deploy permanent M3U and XMLTV URLs."
     />
-    <meta property="og:title" content="Free IPTV EPG Manager" />
+    <meta property="og:title" content="IPTV Manager — EPG Control Center" />
     <meta
       property="og:description"
       content="Discover publicly available IPTV channels, match verified EPG schedules, build custom playlists, and deploy permanent M3U and XMLTV URLs."
@@ -18,11 +19,34 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
     />
+    <script>
+      // Apply the persisted theme before first paint to avoid a flash of the
+      // wrong palette. Keep this small and dependency-free.
+      (function () {
+        var key = 'iptv-manager:theme';
+        var valid = { midnight: '#080B1A', emerald: '#0B1110', oled: '#000000', light: '#F5F7FB' };
+        var theme = 'midnight';
+        try {
+          var raw = window.localStorage.getItem(key);
+          if (raw) {
+            var parsed = raw;
+            try { parsed = JSON.parse(raw); } catch (error) { /* legacy raw value */ }
+            if (Object.prototype.hasOwnProperty.call(valid, parsed)) theme = parsed;
+          }
+        } catch (error) { /* storage unavailable */ }
+        var root = document.documentElement;
+        root.dataset.theme = theme;
+        root.classList.toggle('dark', theme !== 'light');
+        root.style.colorScheme = theme === 'light' ? 'light' : 'dark';
+        var meta = document.getElementById('theme-color');
+        if (meta) meta.setAttribute('content', valid[theme]);
+      })();
+    </script>
   </head>
-  <body class="bg-[#F8F9FA] text-[#111315] dark:bg-[#111315] dark:text-[#ECEFF2] antialiased selection:bg-emerald-500/25 selection:text-emerald-700 dark:selection:text-emerald-200">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

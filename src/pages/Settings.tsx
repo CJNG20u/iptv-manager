@@ -3,17 +3,15 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   Database,
   Download,
   HardDrive,
   Lock,
-  Monitor,
-  Moon,
   Plus,
   RotateCcw,
   Save,
   Server,
-  Sun,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -26,13 +24,15 @@ import {
   EpgMatchingMode,
   EpgProviderConfig,
   RefreshIntervalHours,
-  ThemeMode,
 } from '../types/iptv';
+import { THEMES } from '../services/theme';
 
 export const Settings: React.FC = () => {
   const {
     settings,
     updateSettings,
+    theme,
+    setTheme,
     playlists,
     deployments,
     refreshCatalog,
@@ -57,92 +57,115 @@ export const Settings: React.FC = () => {
   return (
     <div className="space-y-8 max-w-5xl">
       <div>
-        <h1 className="text-2xl font-display font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
+        <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" /> Workspace configuration
+        </div>
+        <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text)] sm:text-3xl">
           Settings
         </h1>
-        <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+        <p className="mt-1.5 text-sm text-[var(--muted)]">
           Configure appearance, self-hosted server endpoints, validation limits, EPG provider fallback order, and backups.
         </p>
       </div>
 
       {/* 1. Appearance & Defaults */}
-      <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-6">
-        <div>
-          <h2 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
-            Appearance & Regional Defaults
-          </h2>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-            Select your interface theme and default discovery preferences
-          </p>
+      <section className="premium-card space-y-6 p-6">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[var(--text)]">
+              Appearance & Regional Defaults
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Choose a complete interface theme and set default discovery preferences. Selection is saved in this browser.
+            </p>
+          </div>
+          <span className="badge-soft hidden sm:inline-flex">{THEMES.find((option) => option.id === theme)?.label ?? 'Midnight Purple'}</span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          <div>
-            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-2">
-              Interface Theme
-            </label>
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-neutral-100 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]">
-              {(
-                [
-                  { id: 'dark', label: 'Dark', icon: Moon },
-                  { id: 'light', label: 'Light', icon: Sun },
-                  { id: 'system', label: 'System', icon: Monitor },
-                ] as Array<{ id: ThemeMode; label: string; icon: React.ComponentType<{ className?: string }> }>
-              ).map((opt) => {
-                const Icon = opt.icon;
-                const active = settings.theme === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => updateSettings({ theme: opt.id })}
-                    className={`flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-md transition-colors ${
-                      active
-                        ? 'bg-white dark:bg-[#232830] text-neutral-900 dark:text-neutral-100 shadow-xs'
-                        : 'text-neutral-600 dark:text-neutral-400'
-                    }`}
+        <div>
+          <label className="mb-2 block text-xs font-semibold text-[var(--text-secondary)]">
+            Interface Theme
+          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4" role="radiogroup" aria-label="Interface theme">
+            {THEMES.map((option) => {
+              const active = theme === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  aria-pressed={active}
+                  onClick={() => setTheme(option.id)}
+                  className="theme-preview p-3 text-left"
+                >
+                  <span
+                    className="mb-3 flex h-20 overflow-hidden rounded-lg border border-[var(--border)]"
+                    style={{ background: option.preview.background }}
+                    aria-hidden="true"
                   >
-                    <Icon className="w-3.5 h-3.5" />
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+                    <span className="m-2 flex w-1/3 flex-col justify-between rounded-md p-2" style={{ background: option.preview.surface }}>
+                      <span className="h-1.5 w-6 rounded-full" style={{ background: option.preview.primary }} />
+                      <span className="space-y-1">
+                        <span className="block h-1 w-full rounded-full opacity-30" style={{ background: option.preview.text }} />
+                        <span className="block h-1 w-2/3 rounded-full opacity-20" style={{ background: option.preview.text }} />
+                      </span>
+                    </span>
+                    <span className="m-2 ml-0 flex flex-1 flex-col justify-between rounded-md p-2" style={{ background: option.preview.surface }}>
+                      <span className="flex items-center gap-1">
+                        <span className="h-3 w-3 rounded-full" style={{ background: option.preview.primary }} />
+                        <span className="h-1 w-8 rounded-full opacity-45" style={{ background: option.preview.text }} />
+                      </span>
+                      <span className="flex items-end gap-1">
+                        <span className="h-4 flex-1 rounded-t-sm" style={{ background: option.preview.primary, opacity: 0.7 }} />
+                        <span className="h-6 flex-1 rounded-t-sm" style={{ background: option.preview.secondary, opacity: 0.7 }} />
+                        <span className="h-3 flex-1 rounded-t-sm" style={{ background: option.preview.primary, opacity: 0.45 }} />
+                      </span>
+                    </span>
+                  </span>
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--text)]">{option.label}</span>
+                    {active && <Check className="h-3.5 w-3.5 text-[var(--primary)]" />}
+                  </span>
+                  <span className="mt-1 block text-[11px] leading-4 text-[var(--muted)]">{option.description}</span>
+                </button>
+              );
+            })}
           </div>
+        </div>
 
+        <div className="grid grid-cols-1 gap-5 border-t border-[var(--border)] pt-5 md:grid-cols-2">
           <div>
-            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-2">
+            <label className="mb-2 block text-xs font-semibold text-[var(--text-secondary)]">
               Default Country
             </label>
             <select
               value={settings.defaultCountryCode}
-              onChange={(e) => updateSettings({ defaultCountryCode: e.target.value })}
-              className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
+              onChange={(event) => updateSettings({ defaultCountryCode: event.target.value })}
+              className="input-premium"
             >
               <option value="ALL">All Countries (Global)</option>
-              {COUNTRIES.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.flag} {c.name}
+              {COUNTRIES.map((country) => (
+                <option key={country.code} value={country.code}>
+                  {country.flag} {country.name}
                 </option>
               ))}
             </select>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-2">
+            <label className="mb-2 block text-xs font-semibold text-[var(--text-secondary)]">
               Default Language
             </label>
             <select
               value={settings.defaultLanguage}
-              onChange={(e) => updateSettings({ defaultLanguage: e.target.value })}
-              className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
+              onChange={(event) => updateSettings({ defaultLanguage: event.target.value })}
+              className="input-premium"
             >
               {['All', 'English', 'Spanish', 'German', 'French', 'Italian', 'Portuguese', 'Japanese', 'Korean', 'Dutch', 'Swedish', 'Hindi'].map(
-                (lang) => (
-                  <option key={lang} value={lang}>
-                    {lang}
-                  </option>
-                )
+                (language) => (
+                  <option key={language} value={language}>{language}</option>
+                ),
               )}
             </select>
           </div>
@@ -152,7 +175,7 @@ export const Settings: React.FC = () => {
       {/* 2. Server, Proxy & Docker Backend Connection */}
       <form
         onSubmit={handleSaveNetwork}
-        className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-5"
+        className="premium-card space-y-5 p-6"
       >
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -208,7 +231,7 @@ export const Settings: React.FC = () => {
       </form>
 
       {/* 3. Refresh & Stream Validation Limits */}
-      <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-5">
+      <section className="premium-card space-y-5 p-6">
         <div>
           <h2 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
             Refresh Schedule & Validation Limits
@@ -377,7 +400,7 @@ export const Settings: React.FC = () => {
         </div>
       </section>
 
-      <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-3">
+      <section className="premium-card space-y-3 p-6">
         <h2 className="text-base font-display font-semibold">EPG Providers</h2>
         <p className="text-xs text-neutral-500">Use Smart EPG Matching on a playlist item to review exact feed candidates, add an XMLTV source and set provider fallback order.</p>
         <button type="button" onClick={refreshCatalog}
@@ -385,14 +408,14 @@ export const Settings: React.FC = () => {
       </section>
       <BulkEpgSettings />
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-3">
+        <section className="premium-card space-y-3 p-6">
           <h2 className="text-base font-display font-semibold">Administrator Authentication</h2>
           <p className="text-xs text-neutral-500">
             {settings.authEnabled ? `Enabled for ${settings.authUsername}` : 'Disabled'}
           </p>
           <p className="text-xs text-neutral-500">Set ADMIN_PASSWORD in the Compose environment to require administrator credentials.</p>
         </section>
-        <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-3">
+        <section className="premium-card space-y-3 p-6">
           <h2 className="text-base font-display font-semibold">Workspace Backup</h2>
           <p className="text-xs text-neutral-500">{playlists.length} playlists · {deployments.length} deployments</p>
           <p className="text-xs text-neutral-500">Download a SQLite snapshot. See the README for the offline restore procedure.</p>

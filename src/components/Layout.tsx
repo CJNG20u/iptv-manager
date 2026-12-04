@@ -8,42 +8,36 @@ import {
   LayoutDashboard,
   ListVideo,
   Menu,
-  Moon,
+  Palette,
   Radio,
   Rocket,
   Settings as SettingsIcon,
-  Sun,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { PAGE_NAVIGATION, PAGE_TITLES } from '../services/navigation';
+import { THEMES, nextTheme } from '../services/theme';
 import { PageId } from '../types/iptv';
 
-const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'discover', label: 'Discover Channels', icon: Compass },
-  { id: 'playlists', label: 'My Playlists', icon: ListVideo },
-  { id: 'epg', label: 'EPG Manager', icon: CalendarRange },
-  { id: 'deployments', label: 'Deployments', icon: Rocket },
-  { id: 'logs', label: 'Activity Logs', icon: Activity },
-  { id: 'settings', label: 'Settings', icon: SettingsIcon },
-];
-
-const PAGE_TITLES: Record<PageId, string> = {
-  dashboard: 'Dashboard',
-  discover: 'Discover Channels',
-  playlists: 'My Playlists',
-  epg: 'EPG Manager',
-  deployments: 'Deployments',
-  logs: 'Activity Logs',
-  settings: 'Settings',
+const NAV_ICONS: Record<PageId, React.ComponentType<{ className?: string }>> = {
+  dashboard: LayoutDashboard,
+  discover: Compass,
+  playlists: ListVideo,
+  epg: CalendarRange,
+  deployments: Rocket,
+  logs: Activity,
+  settings: SettingsIcon,
 };
+
+const NAV_ITEMS = PAGE_NAVIGATION.map(item => ({ ...item, icon: NAV_ICONS[item.id] }));
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
     activePage,
     setActivePage,
+    theme,
+    setTheme,
     settings,
-    updateSettings,
     jobs,
     toasts,
     dismissToast,
@@ -54,16 +48,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const [collapsed, setCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const runningJobs = jobs.filter((j) => j.status === 'running');
-  const isDark =
-    settings.theme === 'dark' ||
-    (settings.theme === 'system' &&
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-color-scheme: dark)').matches);
-
-  const toggleTheme = () => {
-    updateSettings({ theme: isDark ? 'light' : 'dark' });
-  };
+  const runningJobs = jobs.filter((job) => job.status === 'running');
+  const themeDefinition = THEMES.find(candidate => candidate.id === theme) ?? THEMES[0];
 
   const handleNavClick = (id: PageId) => {
     setActivePage(id);
@@ -73,19 +59,25 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const renderSidebarContent = (isMobile = false) => {
     const isNarrow = !isMobile && collapsed;
     return (
-      <div className="flex flex-col h-full bg-white dark:bg-[#14171A] border-r border-neutral-200 dark:border-[#242930]">
-        {/* Brand Row */}
-        <div className="h-16 flex items-center justify-between px-4 border-b border-neutral-200 dark:border-[#242930] shrink-0">
+      <div className="flex h-full flex-col border-r border-[var(--border)] bg-[var(--sidebar)]">
+        <div className="flex h-[72px] shrink-0 items-center justify-between border-b border-[var(--border)] px-3.5">
           <button
             onClick={() => handleNavClick('dashboard')}
-            className="flex items-center gap-2.5 text-left min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-md"
+            className="flex min-w-0 items-center gap-2.5 rounded-xl text-left"
+            aria-label="Open dashboard"
           >
-            <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
-              <Radio className="w-4 h-4" />
+            <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[image:var(--gradient-brand)] text-white shadow-[0_12px_28px_-14px_color-mix(in_srgb,var(--primary)_80%,transparent)]">
+              <Radio className="h-[18px] w-[18px]" />
+              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border-2 border-[var(--sidebar)] bg-[var(--success)]" />
             </div>
             {!isNarrow && (
-              <span className="font-display font-bold text-sm tracking-tight text-neutral-900 dark:text-neutral-100 whitespace-nowrap truncate">
-                Free IPTV EPG
+              <span className="min-w-0">
+                <span className="block truncate font-display text-[15px] font-bold tracking-tight text-[var(--text)]">
+                  IPTV Manager
+                </span>
+                <span className="block text-[9px] font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+                  EPG Control Center
+                </span>
               </span>
             )}
           </button>
@@ -93,61 +85,57 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           {isMobile ? (
             <button
               onClick={() => setMobileMenuOpen(false)}
-              className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-[#1F242B]"
+              className="btn-ghost p-1.5"
               aria-label="Close navigation menu"
             >
-              <X className="w-5 h-5" />
+              <X className="h-5 w-5" />
             </button>
           ) : (
             <button
-              onClick={() => setCollapsed((c) => !c)}
-              className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-[#1F242B] transition-colors shrink-0"
+              onClick={() => setCollapsed((value) => !value)}
+              className="btn-ghost p-1.5"
               aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             >
-              {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+              {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
             </button>
           )}
         </div>
 
-        {/* Navigation Links */}
-        <nav className="flex-1 overflow-y-auto px-2.5 py-4 space-y-1" aria-label="Main navigation">
+        <nav className={`flex-1 space-y-1 overflow-y-auto py-4 ${isNarrow ? 'px-2' : 'px-3'}`} aria-label="Main navigation">
+          {!isNarrow && (
+            <p className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+              Workspace
+            </p>
+          )}
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activePage === item.id;
-            const countLabel =
-              item.id === 'playlists'
-                ? String(playlists.length)
-                : item.id === 'deployments'
-                ? String(deployments.length)
-                : item.id === 'logs' && runningJobs.length > 0
-                ? `${runningJobs.length} active`
-                : null;
+            const count =
+              item.id === 'playlists' ? playlists.length
+                : item.id === 'deployments' ? deployments.length
+                  : item.id === 'logs' && runningJobs.length > 0 ? runningJobs.length
+                    : null;
 
             return (
               <button
                 key={item.id}
                 onClick={() => handleNavClick(item.id)}
                 title={isNarrow ? item.label : undefined}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
-                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-[#1C2026]'
-                } ${isNarrow ? 'justify-center px-2' : ''}`}
+                aria-current={active ? 'page' : undefined}
+                className={`sidebar-nav-item ${active ? 'sidebar-nav-item-active' : ''} ${isNarrow ? 'justify-center px-2' : ''}`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon className={`sidebar-nav-icon h-[17px] w-[17px] shrink-0 ${active ? 'text-[var(--accent)]' : ''}`} />
                 {!isNarrow && (
                   <>
-                    <span className="flex-1 text-left truncate">{item.label}</span>
-                    {countLabel && (
-                      <span
-                        className={`text-xs font-mono tabular-nums ${
-                          item.id === 'logs' && runningJobs.length > 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-neutral-400 dark:text-neutral-500'
-                        }`}
-                      >
-                        {countLabel}
+                    <span className="flex-1 truncate text-left">{item.label}</span>
+                    {count !== null && (
+                      <span className={`min-w-5 rounded-full px-1.5 py-0.5 text-center font-mono text-[10px] ${
+                        item.id === 'logs' && runningJobs.length > 0
+                          ? 'bg-[var(--primary-soft)] text-[var(--primary)]'
+                          : 'bg-[var(--surface-muted)] text-[var(--muted)]'
+                      }`}>
+                        {count}
                       </span>
                     )}
                   </>
@@ -157,40 +145,44 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           })}
         </nav>
 
-        {/* Active Background Task Progress Panel (only shown when real tasks are running) */}
         {runningJobs.length > 0 && !isNarrow && (
-          <div className="mx-3 mb-3 p-3 rounded-lg bg-neutral-100 dark:bg-[#1B1F24] border border-neutral-200 dark:border-[#2A3038]">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-neutral-800 dark:text-neutral-200 truncate">
+          <div className="mx-3 mb-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-[11px] font-semibold text-[var(--text-secondary)]">
                 {runningJobs[0].title}
               </span>
-              <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400 shrink-0">
+              <span className="shrink-0 font-mono text-[10px] text-[var(--primary)]">
                 {runningJobs[0].progress}%
               </span>
             </div>
-            <div className="mt-2 h-1.5 w-full rounded-full bg-neutral-200 dark:bg-[#2A3038] overflow-hidden">
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--surface-muted)]">
               <div
-                className="h-full bg-emerald-500 transition-all duration-200"
+                className="h-full rounded-full bg-[image:var(--gradient-primary)] transition-all duration-300"
                 style={{ width: `${runningJobs[0].progress}%` }}
               />
             </div>
             <button
               onClick={() => handleNavClick('logs')}
-              className="mt-2 text-[11px] font-medium text-neutral-600 dark:text-neutral-400 hover:text-emerald-600 dark:hover:text-emerald-400"
+              className="mt-2 text-[10px] font-semibold text-[var(--muted)] transition-colors hover:text-[var(--primary)]"
             >
-              View {runningJobs.length} background task{runningJobs.length > 1 ? 's' : ''} →
+              {runningJobs.length} active task{runningJobs.length === 1 ? '' : 's'} →
             </button>
           </div>
         )}
 
-        {/* Quiet Mode Context Footer */}
         {!isNarrow && (
-          <div className="px-4 py-3 border-t border-neutral-200 dark:border-[#242930] text-xs text-neutral-500 dark:text-neutral-400">
-            <div className="flex items-center justify-between">
-              <span>Manager API</span>
-              <span className="font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
-                {settings.apiBasePath}
+          <div className="border-t border-[var(--border)] px-4 py-3">
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="flex items-center gap-1.5 text-[var(--muted)]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shadow-[0_0_8px_var(--success)]" />
+                Manager API
               </span>
+              <span className="truncate font-mono text-[10px] text-[var(--muted)]">{settings.apiBasePath}</span>
+            </div>
+            <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-[var(--muted)]">
+              <span className="font-mono">{runningJobs.length ? `${runningJobs.length} running` : 'Idle'}</span>
+              <span className="text-[var(--border-strong)]">·</span>
+              <span>{playlists.length} playlists</span>
             </div>
           </div>
         )}
@@ -199,130 +191,93 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   };
 
   return (
-    <div className="min-h-screen flex bg-[#F8F9FA] dark:bg-[#111315] text-neutral-900 dark:text-[#ECEFF2]">
-      {/* Desktop Sidebar */}
+    <div className="premium-shell flex min-h-screen">
       <aside
-        className={`hidden lg:block shrink-0 sticky top-0 h-screen transition-[width] duration-200 ${
-          collapsed ? 'w-[68px]' : 'w-[252px]'
+        className={`sticky top-0 hidden h-screen shrink-0 transition-[width] duration-200 lg:block ${
+          collapsed ? 'w-[72px]' : 'w-[258px]'
         }`}
       >
         {renderSidebarContent(false)}
       </aside>
 
-      {/* Mobile Drawer Overlay */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-50 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-black/60"
+            className="fixed inset-0 bg-black/65 backdrop-blur-sm"
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative w-64 max-w-[82vw] h-full z-10">
+          <div className="premium-enter relative z-10 h-full w-[280px] max-w-[86vw] rounded-r-2xl shadow-2xl">
             {renderSidebarContent(true)}
           </div>
         </div>
       )}
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar (Clean 3-zone SaaS Top Bar Contract) */}
-        <header className="h-16 sticky top-0 z-30 flex items-center justify-between gap-4 px-4 sm:px-6 lg:px-8 bg-[#F8F9FA]/95 dark:bg-[#111315]/95 backdrop-blur-sm border-b border-neutral-200 dark:border-[#242930]">
-          {/* Left: Mobile Menu + Contextual Breadcrumb */}
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="glass-panel sticky top-0 z-30 flex h-[72px] items-center justify-between gap-4 border-x-0 border-t-0 px-4 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 items-center gap-3">
             <button
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 -ml-2 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-[#1E2228]"
+              className="btn-ghost -ml-1 p-2 lg:hidden"
               aria-label="Open navigation menu"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="h-5 w-5" />
             </button>
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="hidden sm:inline text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
-                Free IPTV EPG Manager
-              </span>
-              <span className="hidden sm:inline text-neutral-400 dark:text-neutral-600">/</span>
-              <span className="font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate">
-                {PAGE_TITLES[activePage]}
-              </span>
-
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="hidden whitespace-nowrap text-[var(--muted)] sm:inline">IPTV Manager</span>
+              <span className="hidden text-[var(--border-strong)] sm:inline">/</span>
+              <span className="truncate font-display font-semibold text-[var(--text)]">{PAGE_TITLES[activePage]}</span>
             </div>
           </div>
 
-          {/* Right: Theme Switch + Primary Contextual Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex shrink-0 items-center gap-2">
             <button
-              onClick={toggleTheme}
-              className="p-2 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-[#1E2228] transition-colors"
-              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              onClick={() => setTheme(nextTheme(theme))}
+              className="btn-secondary px-2.5 py-2"
+              aria-label={`Current theme: ${themeDefinition.label}. Switch theme.`}
+              title={`Theme: ${themeDefinition.label} — click to switch`}
             >
-              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              <Palette className="h-4 w-4 text-[var(--accent)]" />
+              <span className="hidden text-[11px] md:inline">{themeDefinition.label}</span>
             </button>
 
             {activePage !== 'discover' ? (
-              <button
-                onClick={() => setActivePage('discover')}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                <Compass className="w-4 h-4" />
+              <button onClick={() => setActivePage('discover')} className="btn-primary">
+                <Compass className="h-4 w-4" />
                 <span className="hidden sm:inline">Discover Channels</span>
                 <span className="sm:hidden">Discover</span>
               </button>
             ) : (
-              <button
-                onClick={() => setActivePage('playlists')}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
-              >
-                <ListVideo className="w-4 h-4" />
-                <span>My Playlists</span>
+              <button onClick={() => setActivePage('playlists')} className="btn-secondary">
+                <ListVideo className="h-4 w-4" />
+                <span className="hidden sm:inline">My Playlists</span>
               </button>
             )}
           </div>
         </header>
 
-        {/* Page Viewport */}
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <main className="mx-auto w-full max-w-[1500px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           {children}
         </main>
       </div>
 
-      {/* Toast Stack */}
       {toasts.length > 0 && (
-        <div
-          className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-full max-w-sm pointer-events-none px-4 sm:px-0"
-          aria-live="polite"
-        >
-          {toasts.map((t) => (
-            <div
-              key={t.id}
-              className="pointer-events-auto flex items-start justify-between gap-3 rounded-xl bg-white dark:bg-[#191D21] border border-neutral-200 dark:border-[#2D333B] p-3.5 shadow-lg"
-            >
+        <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2 px-4 sm:px-0" aria-live="polite">
+          {toasts.map((toast) => (
+            <div key={toast.id} className="premium-enter glass-panel pointer-events-auto flex items-start justify-between gap-3 rounded-xl border border-[var(--border-strong)] p-3.5 shadow-[var(--shadow-popover)]">
               <div className="min-w-0">
-                <p
-                  className={`text-sm font-medium ${
-                    t.tone === 'success'
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : t.tone === 'error'
-                      ? 'text-rose-700 dark:text-rose-400'
-                      : t.tone === 'warning'
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-neutral-900 dark:text-neutral-100'
-                  }`}
-                >
-                  {t.title}
+                <p className={`text-sm font-semibold ${
+                  toast.tone === 'success' ? 'text-[var(--success)]'
+                    : toast.tone === 'error' ? 'text-[var(--danger)]'
+                      : toast.tone === 'warning' ? 'text-[var(--warning)]'
+                        : 'text-[var(--text)]'
+                }`}>
+                  {toast.title}
                 </p>
-                {t.description && (
-                  <p className="mt-0.5 text-xs text-neutral-600 dark:text-neutral-400">
-                    {t.description}
-                  </p>
-                )}
+                {toast.description && <p className="mt-0.5 text-xs text-[var(--muted)]">{toast.description}</p>}
               </div>
-              <button
-                onClick={() => dismissToast(t.id)}
-                className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 shrink-0"
-                aria-label="Dismiss notification"
-              >
-                <X className="w-3.5 h-3.5" />
+              <button onClick={() => dismissToast(toast.id)} className="btn-ghost shrink-0 p-1" aria-label="Dismiss notification">
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
           ))}

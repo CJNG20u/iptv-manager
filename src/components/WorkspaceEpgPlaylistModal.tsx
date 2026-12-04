@@ -245,7 +245,7 @@ export const WorkspaceEpgPlaylistModal: React.FC<Props> = ({ open, onClose, metr
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 sm:p-6"
       role="dialog" aria-modal="true" aria-labelledby="workspace-epg-title">
-      <div className="w-full max-w-6xl h-[92vh] rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] shadow-xl flex flex-col overflow-hidden">
+      <div className="w-full max-w-6xl h-[92vh] premium-card border border-neutral-200 dark:border-[#272C33] shadow-xl flex flex-col overflow-hidden">
         <header className="px-5 py-4 border-b border-neutral-200 dark:border-[#242930] flex items-start justify-between gap-4 shrink-0">
           <div>
             <h2 id="workspace-epg-title" className="text-lg font-display font-semibold text-neutral-900 dark:text-neutral-100">

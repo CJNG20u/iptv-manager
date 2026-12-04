@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 
 interface ConfirmDialogProps {
@@ -22,58 +22,59 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   onConfirm,
   onCancel,
 }) => {
+  const cancelRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onCancel();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    cancelRef.current?.focus();
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, onCancel]);
+
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
+      className="premium-enter fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
+      aria-describedby="confirm-dialog-description"
     >
-      <div className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
+      <div className="premium-dialog w-full max-w-md p-6">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
             {destructive && (
-              <div className="mt-0.5 text-rose-600 dark:text-rose-400">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--danger-soft)] text-[var(--danger)]">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
             )}
             <div>
-              <h3
-                id="confirm-dialog-title"
-                className="text-base font-semibold text-neutral-900 dark:text-neutral-100"
-              >
+              <h3 id="confirm-dialog-title" className="font-display text-base font-semibold text-[var(--text)]">
                 {title}
               </h3>
-              <p className="mt-1.5 text-sm text-neutral-600 dark:text-neutral-400 leading-relaxed whitespace-pre-line">
+              <p id="confirm-dialog-description" className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-[var(--muted)]">
                 {description}
               </p>
             </div>
           </div>
-          <button
-            onClick={onCancel}
-            className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-[#232830] transition-colors"
-            aria-label="Close dialog"
-          >
-            <X className="w-4 h-4" />
+          <button onClick={onCancel} className="btn-ghost p-1.5" aria-label="Close dialog">
+            <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="mt-6 flex items-center justify-end gap-2.5">
-          <button
-            onClick={onCancel}
-            className="px-4 py-2 text-sm font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830] transition-colors whitespace-nowrap"
-          >
+          <button ref={cancelRef} onClick={onCancel} className="btn-secondary">
             {cancelLabel}
           </button>
           <button
             onClick={onConfirm}
-            className={`px-4 py-2 text-sm font-medium rounded-lg text-white transition-colors whitespace-nowrap ${
-              destructive
-                ? 'bg-rose-600 hover:bg-rose-700'
-                : 'bg-emerald-600 hover:bg-emerald-700'
-            }`}
+            className={destructive
+              ? 'inline-flex items-center justify-center rounded-[var(--radius-sm)] border border-transparent bg-[var(--danger)] px-4 py-2 text-sm font-semibold text-white transition-colors hover:brightness-110'
+              : 'btn-primary'}
           >
             {confirmLabel}
           </button>

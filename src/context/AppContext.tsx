@@ -13,6 +13,7 @@ import { useLiveRefresh } from '../services/useLiveRefresh';
 import { usePreference } from '../services/preferences';
 import { slugify } from '../services/playlistSerializer';
 import { resolvePlaylistItemEpgConfig } from '../services/smartEpgMatcher';
+import { applyTheme, persistTheme, resolveInitialTheme } from '../services/theme';
 import type { CountryInfo } from '../types/iptv';
 import {
   ActivityLogEntry,
@@ -36,6 +37,7 @@ import {
   PlaylistAssignment,
   PlaylistOrganizationMode,
   StreamSource,
+  ThemeId,
   VerifiedAdditionPreview,
   VerifiedAdditionResult,
 } from '../types/iptv';
@@ -64,6 +66,8 @@ interface EpgSearchSnapshot {
 interface AppContextValue {
   activePage: PageId;
   setActivePage: (page: PageId) => void;
+  theme: ThemeId;
+  setTheme: (theme: ThemeId) => void;
   // Contextual navigation helpers
   selectedPlaylistId: string | null;
   setSelectedPlaylistId: (id: string | null) => void;
@@ -248,6 +252,12 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activePage, setActivePage] = usePreference<PageId>('active-page', 'dashboard', true);
+  const [theme, setThemeState] = useState<ThemeId>(() => resolveInitialTheme());
+  const setTheme = useCallback((next: ThemeId) => setThemeState(next), []);
+  useEffect(() => {
+    applyTheme(theme);
+    persistTheme(theme);
+  }, [theme]);
   const [selectedPlaylistId, setSelectedPlaylistId] = usePreference<string | null>('selected-playlist', null, true);
   const [deployWizardPlaylistId, setDeployWizardPlaylistId] = useState<string | null>(null);
   const [logFilterRelatedId, setLogFilterRelatedId] = useState<string | null>(null);
@@ -259,7 +269,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   } | null>(null);
 
   const defaults: AppSettings = {
-    theme: 'system', apiMode: 'backend', apiBasePath: '/api/v1', serverBaseUrl: window.location.origin,
+    theme: 'midnight', apiMode: 'backend', apiBasePath: '/api/v1', serverBaseUrl: window.location.origin,
     defaultCountryCode: '', defaultLanguage: 'All', defaultEpgDurationDays: 3,
     autoRefreshIntervalHours: 12, streamValidationTimeoutSec: 8, concurrentValidationLimit: 2,
     includeInternationalFeeds: false,
@@ -385,14 +395,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [refresh, terminalJobs]);
   useEffect(() => () => snapshot.cancel(), [snapshot]);
-  useEffect(() => {
-    const media = matchMedia('(prefers-color-scheme: dark)');
-    const apply = () => document.documentElement.classList.toggle('dark',
-      settings.theme === 'dark' || (settings.theme === 'system' && media.matches));
-    apply();
-    media.addEventListener('change', apply);
-    return () => media.removeEventListener('change', apply);
-  }, [settings.theme]);
 
   function enqueueMutation<T>(work: () => Promise<T>): Promise<T> {
     mutationCount.current++;
@@ -644,7 +646,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const programmesByChannel = useMemo(() => ({ ...detailProgrammes, ...server.programmesByChannel }),
     [server.programmesByChannel, detailProgrammes]);
   const value: AppContextValue = {
-    activePage, setActivePage, selectedPlaylistId, setSelectedPlaylistId, deployWizardPlaylistId,
+    activePage, setActivePage, theme, setTheme, selectedPlaylistId, setSelectedPlaylistId, deployWizardPlaylistId,
     openDeployWizardForPlaylist: id => { setDeployWizardPlaylistId(id); if (id) setActivePage('deployments'); },
     logFilterRelatedId, openLogsForRelated: id => { setLogFilterRelatedId(id); setActivePage('logs'); },
     detailChannelId, openChannelDetails: setDetailChannelId, smartMatchTarget,
