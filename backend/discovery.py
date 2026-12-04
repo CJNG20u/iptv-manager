@@ -1,6 +1,7 @@
 """Shared catalog filtering, EPG serialization and discovery scope helpers."""
 import json
 import math
+from typing import NamedTuple
 
 from . import bulk_epg, engine, schedules
 from .store import get
@@ -45,37 +46,43 @@ def coverage_hours(schedule):
     return round(total / 3600, 1)
 
 
-def with_epg(db, ch, start):
+class EpgAssessment(NamedTuple):
+    status: str
+    schedule: dict
+    provider: str | None
+    fetched: str | None
+    key: str | None
+
+
+def assess_epg(db, ch, start, item=None, mode="automatic", *, consider_potential=True):
+    item = item or {}
+    config = item.get("epgOverride") or ch.get("epgOverride") or {}
+    schedule, provider, fetched, key = schedules.selected_mapping(db, ch, item, mode, start, schedules.window(start, 3))
+    if schedule:
+        status = "verified"
+    elif consider_potential and schedules.has_potential(db, ch, config, mode):
+        status = "potential"
+    else:
+        status = "missing"
+    return EpgAssessment(status, schedule, provider, fetched, key)
+
+
+def with_epg(db, ch, start, assessment=None):
     feed = feed_id(ch)
-    choices = schedules.mappings(feed)
-    config = ch.get("epgOverride") or {}
-    schedule, provider, fetched = schedules.selected(
-        db, ch, {}, "automatic", start, schedules.window(start, 3))
+    status, schedule, provider, fetched, key = assessment or assess_epg(db, ch, start)
     hours = coverage_hours(schedule)
-    mapping = next((row for site, row in choices if site == provider), None)
-    key = mapping.get("site_id") if mapping is not None else config.get("providerChannelId")
-    full_id = schedules.identity(provider, key, feed) if mapping is not None else config.get("selectedSuggestionId")
-    provider_name = provider
-    if provider and provider.startswith("bulk:"):
-        source = db.execute("SELECT body FROM epg_bulk_sources WHERE id=?", (provider[5:],)).fetchone()
-        if source:
-            provider_name = json.loads(source["body"])["name"]
-        if not key:
-            bulk = next(bulk_epg.exact_schedules(db, ch, start, schedules.window(start, 3)), None)
-            if bulk:
-                _, _, key, _ = bulk
-                full_id = schedules.identity(provider, key, feed)
+    config = ch.get("epgOverride") or {}
+    full_id = schedules.identity(provider, key, feed, config.get("customXmltvUrl", "") if provider == "custom" else "") if provider and key else None
+    provider_name = schedules.provider_name(db, provider)
     programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider_name, start)
     full_dates = len(engine.schedule_days(schedule, start)) == 3
-    status = "verified" if schedule else "not_tested" if choices else "missing"
-    return {**ch, "epgStatus": status, "potentialEpg": bool(choices or schedule), "xmltvChannelId": feed,
+    return {**ch, "epgStatus": status, "potentialEpg": status == "potential", "xmltvChannelId": feed,
             "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
             "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
             "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
                                   providerName=provider_name, xmltvId=feed, timezone=ch["feed"]["timezone"],
                                   timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"], coverageHours=hours,
-                                  matchConfidence=100 if mapping is not None else 0,
-                                  status="verified", lastFetchedAt=fetched)] if provider else [],
+                                  matchConfidence=100, status="verified", lastFetchedAt=fetched)] if schedule and provider else [],
             # Schedule coverage is intentionally independent from whether a
             # programme is airing right now. A future-only guide is still valid.
             "currentProgramme": current, "upcomingProgramme": upcoming,
@@ -160,19 +167,12 @@ def _where(db, filters):
     if f["language"] != "All":
         clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
         values.append(f["language"])
-    if f["epg_status"] == "potential":
-        clauses.append(f"(c.epg_mapped=1 OR {bulk_epg.POTENTIAL_SQL})")
-    elif f["epg_status"] in {"verified", "has_epg"}:
-        statuses = ("verified",) if f["epg_status"] == "verified" else ("verified", "partial")
-        existing = ("json_extract(COALESCE(d.body,c.body),'$.epgStatus') IN (" +
-                    ",".join("?" for _ in statuses) + ")")
-        automatic = ("COALESCE(json_extract(d.body,'$.epgOverride.locked'),0)=0 AND "
-                     "COALESCE(json_extract(d.body,'$.epgOverride.removed'),0)=0")
-        clauses.append(f"({existing} OR ({automatic} AND {bulk_epg.POTENTIAL_SQL}))")
-        values.extend(statuses)
-    elif f["epg_status"] != "All":
-        clauses.append("json_extract(COALESCE(d.body,c.body),'$.epgStatus')=?")
-        values.append(f["epg_status"])
+    if f["epg_status"] == "mapped":
+        # Discovery eligibility is intentionally broader than verified coverage.
+        clauses.append(f"(c.epg_mapped=1 OR {bulk_epg.POTENTIAL_SQL} OR "
+                       "json_extract(d.body,'$.epgOverride.selectedSuggestionId') IS NOT NULL OR "
+                       "json_extract(d.body,'$.epgOverride.customXmltvUrl') IS NOT NULL OR "
+                       "EXISTS (SELECT 1 FROM documents a WHERE a.kind='epg_verified_alias' AND a.id=c.id))")
     return " AND ".join(clauses), values, f
 
 
@@ -196,14 +196,33 @@ def _load(row):
     return ch
 
 
+def _live_filter(status):
+    return status not in {"All", "mapped"}
+
+
+def _assessed_rows(db, filters, start, sort="name_asc"):
+    rows, _, f = _rows(db, filters, sort=sort)
+    requested = f["epg_status"]
+    required = {"has_epg": "verified", "not_tested": "potential"}.get(requested, requested)
+    for row in rows:
+        ch = _load(row)
+        assessment = assess_epg(db, ch, start, consider_potential=required in {"potential", "missing"})
+        if assessment.status == required:
+            yield ch, assessment
+
+
 def _count(db, filters):
-    where, values, _ = _where(db, filters)
+    where, values, f = _where(db, filters)
+    if _live_filter(f["epg_status"]):
+        return sum(1 for _ in _assessed_rows(db, f, engine.now()))
     return db.execute("SELECT COUNT(*) FROM catalog c LEFT JOIN documents d "
                       "ON d.kind='channel' AND d.id=c.id WHERE " + where, values).fetchone()[0]
 
 
 def _ids(db, filters):
-    where, values, _ = _where(db, filters)
+    where, values, f = _where(db, filters)
+    if _live_filter(f["epg_status"]):
+        return [ch["id"] for ch, _ in _assessed_rows(db, f, engine.now())]
     return [row[0] for row in db.execute(
         "SELECT c.id FROM catalog c LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id "
         "WHERE " + where + " ORDER BY c.name,c.id", values)]
@@ -212,18 +231,25 @@ def _ids(db, filters):
 def query(db, filters, page=0, limit=50, sort="name_asc"):
     page = max(0, page)
     f = normalise(filters)
-    total = _count(db, f)
-    rows, values, _ = _rows(db, f, limit, page * limit, sort)
     start = engine.now()
-    channels = [with_epg(db, _load(row), start) for row in rows]
+    if _live_filter(f["epg_status"]):
+        channels = []
+        total = 0
+        for ch, assessment in _assessed_rows(db, f, start, sort):
+            if page * limit <= total < (page + 1) * limit:
+                channels.append(with_epg(db, ch, start, assessment))
+            total += 1
+    else:
+        total = _count(db, f)
+        rows, _, _ = _rows(db, f, limit, page * limit, sort)
+        channels = [with_epg(db, _load(row), start) for row in rows]
     pages = math.ceil(total / limit) if limit else 0
     return {"channels": channels, "more": (page + 1) * limit < total, "total": total,
             "page": page, "pageSize": limit, "pages": pages}
 
 
 def ids(db, filters, limit=None):
-    f = normalise(filters)
-    result = _ids(db, f)
+    result = _ids(db, normalise(filters))
     return result[:limit] if limit else result
 
 
@@ -244,15 +270,21 @@ def scope(db, filters, kind, selected_ids=None, batch_size=50, exhaustive=False)
         base = discovery_filters({})
         base["include_international"] = True
 
-        def selected_count(extra=None):
-            where, values, _ = _where(db, base)
-            sql = ("SELECT COUNT(*) FROM catalog c LEFT JOIN documents d "
-                   "ON d.kind='channel' AND d.id=c.id WHERE c.id IN (" + placeholders + ") AND " + where)
-            return db.execute(sql, [*selected_ids, *values]).fetchone()[0]
+        def selected_count(extra):
+            where, values, f = _where(db, {**base, **extra})
+            joined = (" FROM catalog c LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id "
+                      "WHERE c.id IN (" + placeholders + ") AND " + where)
+            params = [*selected_ids, *values]
+            if _live_filter(f["epg_status"]):
+                start = engine.now()
+                rows = db.execute("SELECT c.body, COALESCE(d.body,c.body)" + joined, params)
+                return sum(assess_epg(db, _load(row), start, consider_potential=False).status == f["epg_status"]
+                           for row in rows)
+            return db.execute("SELECT COUNT(*)" + joined, params).fetchone()[0]
 
         total = len(selected_ids)
         with_streams = selected_count({"stream_status": "available"})
-        with_epg = selected_count({"epg_status": "potential"})
+        with_epg = selected_count({"epg_status": "mapped"})
         already = selected_count({"stream_status": "verified", "epg_status": "verified"})
         eligible = selected_ids
     else:
@@ -262,15 +294,15 @@ def scope(db, filters, kind, selected_ids=None, batch_size=50, exhaustive=False)
         base = f
         total = _count(db, base)
         with_streams = _count_with(db, base, {"stream_status": "available"})
-        with_epg = _count_with(db, base, {"epg_status": "potential"})
+        with_epg = _count_with(db, base, {"epg_status": "mapped"})
         already = _count_with(db, base, {"stream_status": "verified", "epg_status": "verified"})
         eligible_filters = dict(base)
         if kind == "find_working_channels":
             eligible_filters["stream_status"] = "available"
             if not exhaustive:
-                eligible_filters["epg_status"] = "potential"
+                eligible_filters["epg_status"] = "mapped"
         elif not exhaustive:
-            eligible_filters["epg_status"] = "potential"
+            eligible_filters["epg_status"] = "mapped"
         eligible = _ids(db, eligible_filters)
     excluded = max(0, total - len(eligible))
     batches = math.ceil(len(eligible) / batch_size) if eligible else 0

@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 
 from . import bulk_epg, cancellation, engine, regional_epg
 from .network import download
-from .store import database, timestamp
+from .store import channel, database, get, put, timestamp
 
 MAX_GUIDE = engine.MAX_GUIDE
 
@@ -116,6 +116,8 @@ def programme(feed, entry, provider):
 def candidates(db, ch, start, days=3, query="", manual=False):
     feed = ch.get("sourceFeedId") or ch["id"]
     out = []
+    config = ch.get("epgOverride") or {}
+    alias = verified_alias(db, ch)
     for site, mapping in mappings(feed):
         key = mapping.get("site_id")
         entries, fetched = cached(db, site, feed, key, start, window(start, days))
@@ -139,11 +141,16 @@ def candidates(db, ch, start, days=3, query="", manual=False):
                         provenance="verified_backend"))
     for source, options, country_match in bulk_epg.sources_for(db, ch, manual=manual and bool(query)):
         site = "bulk:" + source["id"]
-        for row in bulk_epg.channel_rows(db, source, ch, query):
+        for row in bulk_epg.channel_rows(db, source, ch, query,
+                preferred_key=(config.get("providerChannelId") if config.get("providerId") == site else
+                               alias["providerChannelId"] if alias and alias["providerId"] == site
+                               and alias["feedId"] == feed else None)):
             key = row["id"]
             exact = key in bulk_epg.feed_keys(ch) and country_match
+            remembered = bool(alias and alias["feedId"] == feed and alias["providerId"] == site
+                              and alias["providerChannelId"] == key)
             entries = bulk_epg.schedule(db, source, key, start, window(start, days))
-            status = ("exact_match" if exact else "possible_match" if country_match else "country_mismatch")
+            status = ("exact_match" if exact or remembered else "possible_match" if country_match else "country_mismatch")
             if not entries:
                 status = "missing_schedule"
             out.append(dict(suggestionId=identity(site, key, feed), providerId=site, providerName=options["name"],
@@ -153,7 +160,7 @@ def candidates(db, ch, start, days=3, query="", manual=False):
                             countryFlag=ch["countryFlag"] if country_match else "",
                             language=row["language"] or ch["language"], regionalFeed=ch["feed"]["regionLabel"],
                             timezone=ch["feed"]["timezone"], timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"],
-                            identityConfidence=100 if exact else 45, scheduleAvailable=bool(entries),
+                            identityConfidence=100 if exact or remembered else 45, scheduleAvailable=bool(entries),
                             scheduleCoverageHours=round(sum((engine.xmltv_time(entry.get("stop")) - slot).total_seconds()
                                                            for slot, entry in entries.items()) / 3600, 2),
                             availableScheduleDates=[(start + timedelta(days=d)).date().isoformat()
@@ -164,62 +171,152 @@ def candidates(db, ch, start, days=3, query="", manual=False):
                                                     if slot > start), None),
                             lastSuccessfulRetrieval=source["successful"], matchStatus=status,
                             matchReason=("Exact feed XMLTV ID or canonical main SD ID" if exact else
+                                         "Previously verified for this feed" if remembered else
                                          "Check country, regional feed and programme times before selecting"),
-                            rankScore=95 if exact and entries else 40 if entries else 15,
+                            rankScore=(110 if exact else 90 if remembered else 40 if country_match else 25)
+                            if entries else 15,
                             provenance="verified_backend"))
             if len(out) >= 60:
                 break
         if len(out) >= 60:
             break
-    return sorted(out, key=lambda candidate: -candidate["rankScore"])
+    return sorted(out, key=lambda candidate: (
+        not (config.get("locked") and candidate["suggestionId"] == config.get("selectedSuggestionId")),
+        -candidate["rankScore"],
+    ))
+
+
+def verified_alias(db, ch):
+    # Channel-level approval follows the exact feed. Playlist overrides remain local to the item.
+    return get(db, "epg_verified_alias", ch["id"])
+
+
+def remember_verified_alias(db, ch, config, start):
+    site = config.get("providerId") or ""
+    key = config.get("providerChannelId")
+    feed = ch.get("sourceFeedId") or ch["id"]
+    if (config.get("approved") and not config.get("removed") and site.startswith("bulk:") and key
+            and config.get("selectedSuggestionId") == identity(site, key, feed)):
+        country_match = any(source["id"] == site[5:] for source, _, _ in bulk_epg.sources_for(db, ch))
+        guide, _ = cached(db, site, feed, key, start, window(start, 3)) if country_match else ({}, None)
+        if guide:
+            put(db, "epg_verified_alias", {"id": ch["id"], "feedId": feed, "providerId": site,
+                                           "providerChannelId": key, "verifiedAt": start.isoformat()})
+
+
+def has_potential(db, ch, config, mode="automatic"):
+    if config.get("removed"):
+        return False
+    if config.get("selectedSuggestionId") or config.get("customXmltvUrl") or config.get("fallbackProviderIds"):
+        return True
+    if config.get("locked") or mode != "automatic":
+        return False
+    feed = ch.get("sourceFeedId") or ch["id"]
+    if mappings(feed):
+        return True
+    alias = verified_alias(db, ch)
+    for source, _, _ in bulk_epg.sources_for(db, ch):
+        if alias and alias["feedId"] == feed and alias["providerId"] == "bulk:" + source["id"]:
+            if db.execute("SELECT 1 FROM epg_bulk_channels WHERE source=? AND generation=? AND id=?",
+                          (source["id"], source["generation"], alias["providerChannelId"])).fetchone():
+                return True
+        if next(iter(bulk_epg.channel_rows(db, source, ch)), None):
+            return True
+    return False
+
+
+def provider_name(db, site):
+    if site and site.startswith("bulk:"):
+        row = db.execute("SELECT body FROM epg_bulk_sources WHERE id=?", (site[5:],)).fetchone()
+        if row:
+            return json.loads(row["body"])["name"]
+    return site
 
 
 def selected(db, ch, item, mode, start, end):
+    guide, site, fetched, _ = selected_mapping(db, ch, item, mode, start, end)
+    return guide, site, fetched
+
+
+def selected_mapping(db, ch, item, mode, start, end):
     feed = ch.get("sourceFeedId") or ch["id"]
     config = item.get("epgOverride") or ch.get("epgOverride") or {}
     if config.get("removed"):
-        return {}, None, None
-    if config.get("customXmltvUrl") and config.get("approved"):
-        guide, fetched = cached(db, "custom", feed, config["exactXmltvId"], start, end, config["customXmltvUrl"])
-        return guide, "custom", fetched
+        return {}, None, None, None
+    if config.get("customXmltvUrl") and config.get("approved") and config.get("exactXmltvId"):
+        key = config["exactXmltvId"]
+        guide, fetched = cached(db, "custom", feed, key, start, end, config["customXmltvUrl"])
+        if guide or config.get("locked") or mode != "automatic":
+            return guide, "custom", fetched, key
     choices = mappings(feed)
     primary = config.get("selectedSuggestionId")
     fallbacks = config.get("fallbackProviderIds", [])
     selected_site = config.get("providerId") or ""
     allowed = ([primary] if config.get("approved") else []) + fallbacks
-    if primary or config.get("locked") or mode != "automatic":
-        explicit = [(site, row) for candidate in allowed for site, row in choices
-                    if identity(site, row.get("site_id"), feed) == candidate]
-        if selected_site.startswith("bulk:") and primary in allowed and config.get("providerChannelId"):
-            key = config["providerChannelId"]
-            if primary == identity(selected_site, key, feed):
-                guide, fetched = cached(db, selected_site, feed, key, start, end)
-                if guide:
-                    return guide, selected_site, fetched
-        choices = explicit if config.get("locked") or mode != "automatic" else explicit + [
-            row for row in choices if row not in explicit]
-    merged, provider, successful = {}, None, None
+    key = config.get("providerChannelId")
+    if selected_site.startswith("bulk:") and primary and primary in allowed and key:
+        if primary == identity(selected_site, key, feed):
+            guide, fetched = cached(db, selected_site, feed, key, start, end)
+            if guide or config.get("locked") and not fallbacks:
+                return guide, selected_site, fetched, key
+
+    explicit = [(site, row) for candidate in allowed for site, row in choices
+                if identity(site, row.get("site_id"), feed) == candidate]
+    for site, row in explicit:
+        provider_key = row.get("site_id")
+        guide, fetched = cached(db, site, feed, provider_key, start, end)
+        if guide:
+            return guide, site, fetched, provider_key
+    if config.get("locked") or mode != "automatic":
+        return {}, None, None, None
+
+    # A full XMLTV feed ID outranks aliases. Keep existing curated schedules
+    # ahead of the less specific canonical-main fallback.
+    bulk = next(bulk_epg.exact_schedules(db, ch, start, end), None)
+    if bulk and bulk[2] == feed:
+        source, _, key, guide = bulk
+        return guide, "bulk:" + source["id"], source["successful"], key
+    merged, provider, successful, selected_key = {}, None, None, None
     for site, row in choices:
-        schedule, fetched = cached(db, site, feed, row.get("site_id"), start, end)
+        provider_key = row.get("site_id")
+        schedule, fetched = cached(db, site, feed, provider_key, start, end)
         if schedule:
             engine.merge_schedule(merged, schedule)
             if not provider:
-                provider, successful = site, fetched
-                if primary == identity(site, row.get("site_id"), feed):
-                    return merged, provider, successful
+                provider, successful, selected_key = site, fetched, provider_key
             if engine.has_current_programme(merged, start) and len(engine.schedule_days(merged, start)) >= min(3, (end.date() - start.date()).days):
                 break
-    if not merged and not config.get("locked") and mode == "automatic":
-        bulk = next(bulk_epg.exact_schedules(db, ch, start, end), None)
+    if not merged:
         if bulk:
-            source, _, _, guide = bulk
-            return guide, "bulk:" + source["id"], source["successful"]
+            source, _, key, guide = bulk
+            return guide, "bulk:" + source["id"], source["successful"], key
+        alias = verified_alias(db, ch)
+        if alias and alias["feedId"] == feed:
+            site, key = alias["providerId"], alias["providerChannelId"]
+            if any(source["id"] == site[5:] for source, _, _ in bulk_epg.sources_for(db, ch)):
+                guide, fetched = cached(db, site, feed, key, start, end)
+                if guide:
+                    return guide, site, fetched, key
     if not config and mode == "automatic" and feed == engine.AZTECA_DELAYED:
-        national, _, national_fetch = selected(db, {**ch, "sourceFeedId": engine.AZTECA_NATIONAL}, {}, mode,
-                                  start - timedelta(hours=1), end)
+        # Use the known national feed's metadata, never the delayed feed's country/region
+        # with a rewritten ID. Only the exact national input may be shifted here.
+        national_feed = channel(db, engine.AZTECA_NATIONAL)
+        if national_feed:
+            national, _, national_fetch, national_key = selected_mapping(
+                db, {**national_feed, "epgOverride": None}, {}, mode, start - timedelta(hours=1), end)
+        else:
+            national, national_fetch, national_key = {}, None, None
+            for site, row in mappings(engine.AZTECA_NATIONAL):
+                provider_key = row.get("site_id")
+                entries, fetched = cached(db, site, engine.AZTECA_NATIONAL, provider_key,
+                                          start - timedelta(hours=1), end)
+                if entries:
+                    engine.merge_schedule(national, entries)
+                    if national_key is None:
+                        national_fetch, national_key = fetched, provider_key
         all_entries = {engine.AZTECA_NATIONAL: national, feed: merged}
         engine.apply_verified_delay(all_entries, {feed}, start, end)
         merged = all_entries[feed]
-        provider = provider or ("Azteca Uno +1h" if merged else None)
-        successful = successful or (national_fetch if merged else None)
-    return merged, provider, successful
+        if merged and not provider:
+            provider, successful, selected_key = "Azteca Uno +1h", national_fetch, national_key
+    return merged, provider, successful, selected_key

@@ -36,6 +36,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
     openSmartEpgMatcher,
     channelMap,
     playlists,
+    epgCoverage,
     settings,
     applySmartEpgMapping,
     updateSmartEpgConfig,
@@ -111,8 +112,24 @@ export const SmartEpgMatcherModal: React.FC = () => {
 
   const currentConfig = useMemo(() => {
     if (!channel) return null;
-    return resolvePlaylistItemEpgConfig(channel, targetItem);
-  }, [channel, targetItem]);
+    const config = resolvePlaylistItemEpgConfig(channel, targetItem);
+    if (!config.selectedSuggestionId) return config;
+    const status = targetItem && targetPlaylist ? epgCoverage.find(entry =>
+      entry.playlistId === targetPlaylist.id && entry.itemId === targetItem.itemId) : undefined;
+    const effective = channel.epgProviders[0];
+    const scheduleAvailable = status
+      ? status.status === 'verified' && status.providerId === config.providerId &&
+        status.xmltvId === (config.customXmltvUrl ? config.exactXmltvId : config.providerChannelId)
+      : channel.epgStatus === 'verified' && effective?.providerId === config.selectedSuggestionId;
+    return { ...config, scheduleAvailable };
+  }, [channel, targetItem, targetPlaylist, epgCoverage]);
+
+  const rankedSuggestions = useMemo(() => {
+    const lockedSelection = currentConfig?.locked && currentConfig.selectedSuggestionId;
+    if (!lockedSelection) return suggestions;
+    return [...suggestions].sort((a, b) =>
+      Number(b.suggestionId === lockedSelection) - Number(a.suggestionId === lockedSelection));
+  }, [currentConfig?.locked, currentConfig?.selectedSuggestionId, suggestions]);
 
   const previewSuggestion = useMemo(
     () => suggestions.find((s) => s.suggestionId === previewSuggestionId) ?? null,
@@ -462,7 +479,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
                     Evaluating feed identity, country, regional compatibility, and schedule availability…
                   </div>
                 ) : (
-                  suggestions.map((sug, index) => {
+                  rankedSuggestions.map((sug, index) => {
                     const isSelected =
                       !currentConfig.removed &&
                       currentConfig.selectedSuggestionId === sug.suggestionId;

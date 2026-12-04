@@ -98,11 +98,11 @@ export const EpgStatusIndicator: React.FC<{
       </span>
     );
   }
-  if (status === 'partial') {
+  if (status === 'partial' || status === 'potential') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
         <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-        <span>Partial EPG</span>
+        <span>{status === 'potential' ? 'Potential EPG' : 'Partial EPG'}</span>
       </span>
     );
   }

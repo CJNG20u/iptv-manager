@@ -45,6 +45,7 @@ try {
   let resultDelay = 0;
   let catalogRequests = 0;
   const providerSources = [];
+  let showCoverage = false;
   const getActivity = () => ({
     jobs: [{ id: 'job', type: 'channel_discovery', title: 'Batch scan', status: 'running', progress: processed }],
     logs: [],
@@ -73,6 +74,18 @@ try {
       providerSources.length = 0;
       return send({});
     }
+    if (pathname.includes('/epg/match/')) return send({ suggestions: [] });
+    if (pathname.endsWith('/state') && showCoverage) return send({
+      channels: [{ ...catalogFeed, feed: { countryCode: 'US', timezone: 'UTC', regionLabel: 'National' } }],
+      playlists: [{ id: 'coverage', name: 'Coverage lineup', items: [] }], deployments: [],
+      settings: { authEnabled: true }, programmesByChannel: {},
+      lastBulkEpgRefresh: '2026-12-04T00:00:00Z',
+      epgCoverage: [
+        { itemId: 'v', playlistId: 'coverage', channelId: catalogFeed.id, status: 'verified', countryCode: 'US',
+          providerId: 'bulk:fixture', providerName: 'Fixture guide', xmltvId: 'fixture.us', locked: true },
+        { itemId: 'p', playlistId: 'coverage', channelId: catalogFeed.id, status: 'potential', countryCode: 'MX', locked: false },
+      ],
+    });
     if (pathname.endsWith('/state')) return send({
       channels: [], playlists: [], deployments: [], settings: { authEnabled: true }, programmesByChannel: {},
       catalog: { countries: [{ code: 'US', name: 'USA', flag: '🇺🇸' }], languages: [{ name: 'English' }], categories: [{ name: 'News' }] },
@@ -175,8 +188,21 @@ try {
   await providerCard.getByRole('button', { name: 'Delete', exact: true }).click();
   await page.getByRole('button', { name: 'Delete source', exact: true }).click();
   await providerCard.waitFor({ state: 'hidden' });
+  showCoverage = true;
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).first().click();
+  await page.reload();
+  const coverage = page.getByRole('region', { name: 'Playlist EPG Coverage' });
+  await coverage.getByText('50%').waitFor();
+  assert.equal(await coverage.getByRole('row').count(), 3);
+  await coverage.getByRole('button', { name: /Mexico coverage/ }).click();
+  assert.equal(await coverage.getByRole('row').count(), 2);
+  await coverage.getByRole('button', { name: /Fixture guide 1/ }).click();
+  await coverage.getByText('fixture.us').waitFor();
+  await coverage.getByText('Locked', { exact: true }).waitFor();
+  await coverage.getByRole('button', { name: 'Change Provider' }).click();
+  await page.getByRole('dialog').getByText(/Smart EPG Matching/).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Chromium discovery polling, focus, selection, API failure, reload, and XMLTV source management checks passed');
+  console.log('Chromium discovery polling, focus, selection, API failure, reload, XMLTV source management, and playlist coverage checks passed');
 } finally {
   await browser?.close();
   server.close();

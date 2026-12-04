@@ -108,7 +108,7 @@ export function BulkEpgSettings() {
               <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 text-xs">
                 {[
                   ['XMLTV channels', number(source.stats.channels)], ['Cached programmes', number(source.stats.programmes)],
-                  ['Matched catalog feeds', number(source.matchedFeeds)], ['Verified EPG mappings', number(source.verifiedMappings)],
+                  ['Matched catalog feeds', number(source.matchedFeeds)], ['Exact feeds with usable schedules', number(source.verifiedMappings)],
                   ['Schedule coverage', source.stats.coverageStart ? `${date(source.stats.coverageStart)} – ${date(source.stats.coverageEnd)}` : '—'],
                   ['Programme cache size', size(source.stats.cacheBytes)], ['Download size', size(source.stats.downloadBytes)],
                   ['Last successful refresh', date(source.lastSuccessfulRefresh)], ['Next scheduled refresh', date(source.nextRefresh)],

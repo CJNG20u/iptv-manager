@@ -327,22 +327,23 @@ CATALOG_JOIN = """
       AND bc.id IN (c.id, CASE WHEN substr(c.id,-3)='@SD'
           AND json_extract(c.body,'$.feed.isPrimary')=1
           AND COALESCE(json_extract(c.body,'$.feed.regionLabel'),'') IN ('','SD')
+          AND COALESCE(json_extract(c.body,'$.scope'),'') NOT IN ('local','regional')
+          AND COALESCE(json_extract(c.body,'$.feed.isInternational'),0)=0
           THEN substr(c.id,1,length(c.id)-3) END)
 """
 CATALOG_COUNTRY = """(json_array_length(json_extract(s.body,'$.countries'))=0 OR EXISTS (
     SELECT 1 FROM json_each(s.body,'$.countries') country
     WHERE instr(','||c.feed_countries||',', ','||country.value||',')>0))"""
 POTENTIAL_SQL = f"""EXISTS (SELECT 1 FROM epg_bulk_sources s {CATALOG_JOIN}
-    WHERE json_extract(s.body,'$.enabled')=1 AND {CATALOG_COUNTRY} AND EXISTS (
-        SELECT 1 FROM epg_bulk_programmes p WHERE p.source=bc.source AND p.generation=bc.generation
-        AND p.id=bc.id AND p.stop>unixepoch() AND p.start<unixepoch('now','+3 days')))"""
+    WHERE json_extract(s.body,'$.enabled')=1 AND {CATALOG_COUNTRY})"""
 
 
 def feed_keys(ch):
     feed_id = ch.get("sourceFeedId") or ch["id"]
     feed = ch.get("feed") or {}
     keys = [feed_id]
-    if feed_id.endswith("@SD") and feed.get("isPrimary") and feed.get("regionLabel", "") in {"", "SD"}:
+    if (feed_id.endswith("@SD") and feed.get("isPrimary") and feed.get("regionLabel", "") in {"", "SD"}
+            and ch.get("scope") not in {"local", "regional"} and not feed.get("isInternational")):
         keys.append(feed_id[:-3])
     return keys
 
@@ -359,7 +360,7 @@ def sources_for(db, ch, manual=False):
             yield row, options, match
 
 
-def channel_rows(db, source, ch, query="", exact_only=False):
+def channel_rows(db, source, ch, query="", exact_only=False, preferred_key=None):
     keys = feed_keys(ch)
     slot_list = ",".join("?" for _ in keys)
     params = [source["id"], source["generation"]]
@@ -368,9 +369,11 @@ def channel_rows(db, source, ch, query="", exact_only=False):
     elif query:
         where, params = "(instr(lower(id),lower(?))>0 OR instr(lower(name),lower(?))>0)", [*params, query, query]
     else:
-        where, params = f"(id IN ({slot_list}) OR normalized=?)", [*params, *keys, normalize(ch["name"])]
+        where, params = (f"(id IN ({slot_list}) OR normalized=? OR id=?)",
+                         [*params, *keys, normalize(ch["name"]), preferred_key])
     return db.execute(f"""SELECT * FROM epg_bulk_channels WHERE source=? AND generation=? AND {where}
-        ORDER BY CASE WHEN id IN ({slot_list}) THEN 0 ELSE 1 END, id LIMIT 24""", [*params, *keys])
+        ORDER BY CASE WHEN id=? THEN 0 WHEN id IN ({slot_list}) THEN 1 ELSE 2 END, id LIMIT 24""",
+        [*params, keys[0], *keys])
 
 
 def schedule(db, source, key, start, end):
@@ -394,11 +397,12 @@ def schedule(db, source, key, start, end):
 
 
 def exact_schedules(db, ch, start, end):
-    for source, options, _ in sources_for(db, ch):
-        for row in channel_rows(db, source, ch, exact_only=True):
-            guide = schedule(db, source, row["id"], start, end)
+    sources = list(sources_for(db, ch))
+    for key in feed_keys(ch):
+        for source, options, _ in sources:
+            guide = schedule(db, source, key, start, end)
             if guide:
-                yield source, options, row["id"], guide
+                yield source, options, key, guide
 
 
 def cleanup_orphan():

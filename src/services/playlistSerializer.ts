@@ -1,4 +1,4 @@
-import type { Channel, Playlist } from '../types/iptv';
+import type { Channel, Playlist, PlaylistEpgCoverage } from '../types/iptv';
 import { resolvePlaylistItemEpgConfig } from './smartEpgMatcher';
 
 export function triggerFileDownload(filename: string, content: string, mimeType = 'text/plain;charset=utf-8') {
@@ -13,7 +13,8 @@ export function triggerFileDownload(filename: string, content: string, mimeType 
   URL.revokeObjectURL(url);
 }
 
-export function computePlaylistStats(playlist: Playlist, channelMap: Record<string, Channel>) {
+export function computePlaylistStats(playlist: Playlist, channelMap: Record<string, Channel>,
+                                     coverage: PlaylistEpgCoverage[] = []) {
   const pairs = playlist.items
     .map((i) => ({ item: i, ch: channelMap[i.channelId] }))
     .filter((x) => Boolean(x.ch) && x.item.enabled !== false);
@@ -27,29 +28,15 @@ export function computePlaylistStats(playlist: Playlist, channelMap: Record<stri
   let uncertainEpg = 0;
   let missingEpg = 0;
 
+  const byItem = new Map(coverage.filter(entry => entry.playlistId === playlist.id)
+    .map(entry => [entry.itemId, entry.status]));
   for (const { item, ch } of pairs) {
     const cfg = resolvePlaylistItemEpgConfig(ch, item);
-    if (cfg.removed || cfg.matchStatus === 'missing_schedule' || !cfg.providerId) {
-      missingEpg++;
-    } else if (
-      !cfg.approved ||
-      cfg.matchStatus === 'possible_match' ||
-      cfg.matchStatus === 'regional_mismatch' ||
-      cfg.matchStatus === 'country_mismatch' ||
-      cfg.matchStatus === 'timezone_mismatch' ||
-      cfg.matchStatus === 'unverified_source'
-    ) {
-      uncertainEpg++;
-    } else if (item.epgOverride) {
-      if (cfg.scheduleAvailable) verifiedEpg++;
-      else missingEpg++;
-    } else if (ch.epgStatus === 'verified') {
-      verifiedEpg++;
-    } else if (ch.epgStatus === 'partial') {
-      partialEpg++;
-    } else {
-      missingEpg++;
-    }
+    const status = byItem.get(item.itemId) ?? (!item.epgOverride && !ch.epgOverride ? ch.epgStatus : undefined);
+    if (status === 'verified') verifiedEpg++;
+    else if (status === 'partial') partialEpg++;
+    else if (status === 'potential' || !status && cfg.providerId && !cfg.removed) uncertainEpg++;
+    else missingEpg++;
   }
 
   const workingStreams = pairs.filter((x) => x.ch.streamStatus === 'verified').length;

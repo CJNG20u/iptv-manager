@@ -49,7 +49,7 @@ export const ALL_CATEGORIES: ChannelCategory[] = [
 ];
 
 export type StreamStatus = 'verified' | 'unavailable' | 'not_tested' | 'reachable' | 'timeout' | 'unsupported' | 'authentication_required';
-export type EpgStatus = 'verified' | 'partial' | 'missing' | 'not_tested';
+export type EpgStatus = 'verified' | 'potential' | 'partial' | 'missing' | 'not_tested';
 export type StreamResolution = '4K' | '1080p' | '720p' | '576i' | '480p' | 'Unknown';
 export type ChannelScope = 'national' | 'local' | 'unknown';
 
@@ -385,6 +385,7 @@ export interface DiscoverySummary {
   bothVerified: number;
   failedStreams: number;
   missingEpg: number;
+  potentialEpg?: number;
   cachedReused: number;
   remaining: number;
   progress: number;
@@ -392,6 +393,19 @@ export interface DiscoverySummary {
   elapsedMs: number;
   estimatedRemainingMs?: number | null;
   updatedAt?: string;
+}
+
+export interface PlaylistEpgCoverage {
+  itemId: string;
+  playlistId: string;
+  channelId: string;
+  countryCode: string;
+  status: 'verified' | 'potential' | 'missing';
+  providerId?: string | null;
+  providerName?: string | null;
+  xmltvId?: string | null;
+  lastRefresh?: string | null;
+  locked: boolean;
 }
 
 export interface DiscoveryResult {

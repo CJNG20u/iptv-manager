@@ -281,7 +281,8 @@ def discovery_summary(run):
     verified_epg = sum(1 for result in results.values() if result.get("epgVerified"))
     both = sum(1 for result in results.values() if result.get("bothVerified"))
     failed = sum(1 for result in results.values() if result.get("streamStatus") in FAILED_STREAM_STATUSES)
-    missing = sum(1 for result in results.values() if not result.get("epgVerified"))
+    potential = sum(1 for result in results.values() if result.get("epgStatus") == "potential")
+    missing = processed - verified_epg - potential
     cached = sum(1 for result in results.values() if result.get("cached"))
     batch_size = run.get("batchSize", 50)
     current_batch = min(run.get("currentIndex", 0) // batch_size + 1,
@@ -309,6 +310,7 @@ def discovery_summary(run):
         "bothVerified": both,
         "failedStreams": failed,
         "missingEpg": missing,
+        "potentialEpg": potential,
         "cachedReused": cached,
         "remaining": remaining_feeds,
         "progress": round(100 * processed / eligible) if eligible else (100 if run.get("state") == "done" else 0),
@@ -333,19 +335,18 @@ def _stream_cached(ch, started):
     return checked_at <= started and started - checked_at <= timedelta(days=7)
 
 
-def _epg_cached(db, ch, started):
-    schedule, _, fetched = schedules.selected(db, ch, {}, "automatic", started,
-                                              schedules.window(started, 3))
-    if not schedule or not fetched:
+def _epg_cached(assessment, started):
+    if assessment.status != "verified" or not assessment.fetched:
         return False
     try:
-        fetched_at = datetime.fromisoformat(fetched)
+        fetched_at = datetime.fromisoformat(assessment.fetched)
     except ValueError:
         return False
     return fetched_at <= started and started - fetched_at <= timedelta(hours=2)
 
 
-def _result_entry(ch, stream_verified, epg_verified, provider, cached):
+def _result_entry(ch, stream_verified, epg_status, provider, cached):
+    epg_verified = epg_status == "verified"
     return {
         "id": ch["id"],
         "name": ch.get("name", ""),
@@ -354,7 +355,7 @@ def _result_entry(ch, stream_verified, epg_verified, provider, cached):
         "category": ch.get("category", ""),
         "streamStatus": ch.get("streamStatus", "not_tested"),
         "streamVerified": bool(stream_verified),
-        "epgStatus": "verified" if epg_verified else "missing",
+        "epgStatus": epg_status,
         "epgVerified": bool(epg_verified),
         "bothVerified": bool(stream_verified and epg_verified),
         "cached": bool(cached),
@@ -425,14 +426,11 @@ def _process_discovery_batch(job, run, batch_ids, started):
             source = next((s for s in current["streams"]
                            if s["id"] == current["selectedStreamId"]), None)
             stream_verified = bool(source and source["status"] == "verified")
-            schedule, provider, fetched = schedules.selected(
-                db, current, {}, "automatic", started, schedules.window(started, 3))
-            epg_verified = bool(schedule)
+            assessment = discovery.assess_epg(db, current, engine.now())
             cached = ch["id"] in cached_streams if kind == "find_working_channels" else False
-            if kind != "find_working_channels" or not cached:
-                cached = _epg_cached(db, current, started)
-            results[ch["id"]] = _result_entry(current, stream_verified, epg_verified,
-                                              provider, cached)
+            cached = cached or _epg_cached(assessment, started)
+            results[ch["id"]] = _result_entry(current, stream_verified, assessment.status,
+                                              schedules.provider_name(db, assessment.provider), cached)
     results.update(missing_results)
     return results, provider_state["name"]
 

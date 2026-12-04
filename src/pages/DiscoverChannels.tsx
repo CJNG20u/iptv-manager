@@ -85,7 +85,7 @@ export const DiscoverChannels: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = usePreference<'All' | ChannelCategory>('discover:category', 'All');
   const [selectedLanguage, setSelectedLanguage] = usePreference<string>('discover:language', 'All');
   const [selectedResolution, setSelectedResolution] = usePreference<'All' | StreamResolution>('discover:resolution', 'All');
-  const [selectedEpgFilter, setSelectedEpgFilter] = usePreference<'All' | 'potential' | 'has_epg' | EpgStatus>('discover:epg', 'All');
+  const [selectedEpgFilter, setSelectedEpgFilter] = usePreference<'All' | 'has_epg' | EpgStatus>('discover:epg', 'All');
   const [selectedStreamFilter, setSelectedStreamFilter] = usePreference<'All' | 'available' | StreamStatus>('discover:stream', 'All');
   const [selectedScope, setSelectedScope] = usePreference<'All' | ChannelScope>('discover:scope', 'All');
   const [internationalPreference, setIncludeInternational] = usePreference<boolean | null>('discover:international', null);
@@ -683,7 +683,7 @@ export const DiscoverChannels: React.FC = () => {
           <div className="lg:col-span-3">
             <select
               aria-label="Filter by EPG availability"
-              value={selectedEpgFilter}
+              value={selectedEpgFilter === 'not_tested' ? 'potential' : selectedEpgFilter}
               onChange={(e) => setSelectedEpgFilter(e.target.value as 'All' | 'has_epg' | EpgStatus)}
               className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038] text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-emerald-500"
             >
@@ -693,7 +693,6 @@ export const DiscoverChannels: React.FC = () => {
               <option value="has_epg">EPG: Verified + Partial</option>
               <option value="partial">EPG: Partial only</option>
               <option value="missing">EPG: Missing</option>
-              <option value="not_tested">EPG: Not tested</option>
             </select>
           </div>
         </div>

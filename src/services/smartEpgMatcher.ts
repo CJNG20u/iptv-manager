@@ -77,7 +77,7 @@ export function resolvePlaylistItemEpgConfig(
 
   const defaultStatus: EpgMatchStatus =
     channel.epgMatchStatus ??
-    (channel.epgStatus === 'missing' || channel.epgStatus === 'not_tested'
+    (channel.epgStatus === 'missing' || channel.epgStatus === 'not_tested' || channel.epgStatus === 'potential'
       ? 'missing_schedule'
       : channel.epgIssue === 'timezone_mismatch'
       ? 'timezone_mismatch'

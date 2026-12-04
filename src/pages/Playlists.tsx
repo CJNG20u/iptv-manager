@@ -58,6 +58,7 @@ export const Playlists: React.FC = () => {
   const {
     channels,
     channelMap,
+    epgCoverage,
     countries,
     programmesByChannel,
     playlists,
@@ -272,8 +273,8 @@ export const Playlists: React.FC = () => {
   };
 
   const activeStats = useMemo(
-    () => (activePlaylist ? computePlaylistStats(activePlaylist, channelMap) : null),
-    [activePlaylist, channelMap]
+    () => (activePlaylist ? computePlaylistStats(activePlaylist, channelMap, epgCoverage) : null),
+    [activePlaylist, channelMap, epgCoverage]
   );
 
   const editItems = (edit: (items: PlaylistItem[]) => PlaylistItem[]) => {
@@ -1657,7 +1658,7 @@ export const Playlists: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {playlists.map((pl) => {
-            const st = computePlaylistStats(pl, channelMap);
+            const st = computePlaylistStats(pl, channelMap, epgCoverage);
             const dep = deployments.find((d) => d.playlistId === pl.id);
 
             return (

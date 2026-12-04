@@ -32,6 +32,7 @@ import {
   PageId,
   Playlist,
   PlaylistItem,
+  PlaylistEpgCoverage,
   PlaylistAssignment,
   StreamSource,
 } from '../types/iptv';
@@ -70,6 +71,8 @@ interface AppContextValue {
 
   channelMap: Record<string, Channel>;
   programmesByChannel: Record<string, EpgProgramme[]>;
+  epgCoverage: PlaylistEpgCoverage[];
+  lastBulkEpgRefresh: string | null;
   playlists: Playlist[];
   stateReady: boolean;
   deployments: Deployment[];
@@ -232,10 +235,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deployments: Deployment[];
     settings: Partial<AppSettings>;
     programmesByChannel: Record<string, EpgProgramme[]>;
+    epgCoverage: PlaylistEpgCoverage[];
+    lastBulkEpgRefresh: string | null;
     catalog?: { countries: CountryInfo[]; categories: {name: string}[]; languages: {name: string}[] };
   };
   const [server, setServer] = useState<ServerState>({
-    channels: [], playlists: [], deployments: [], settings: {}, programmesByChannel: {},
+    channels: [], playlists: [], deployments: [], settings: {}, programmesByChannel: {}, epgCoverage: [], lastBulkEpgRefresh: null,
   });
   const [stateReady, setStateReady] = useState(false);
   const [discovered, setDiscovered] = useState<Record<string, Channel>>({});
@@ -294,6 +299,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             deployments: reconcileCollection(previous.deployments, value.deployments),
             settings: retainEqual(previous.settings, value.settings),
             programmesByChannel: retainEqual(previous.programmesByChannel, value.programmesByChannel),
+            epgCoverage: retainEqual(previous.epgCoverage, value.epgCoverage ?? []),
+            lastBulkEpgRefresh: value.lastBulkEpgRefresh ?? null,
             catalog: retainEqual(previous.catalog, value.catalog),
           };
           return (Object.keys(next) as (keyof ServerState)[]).some(key => next[key] !== previous[key]) ? next : previous;
@@ -540,6 +547,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     detailChannelId, openChannelDetails: setDetailChannelId, smartMatchTarget,
     openSmartEpgMatcher: setSmartMatchTarget,
     channels, channelMap, programmesByChannel, playlists: server.playlists, stateReady,
+    epgCoverage: server.epgCoverage, lastBulkEpgRefresh: server.lastBulkEpgRefresh,
     countries: server.catalog?.countries ?? [],
     catalogCategories: (server.catalog?.categories ?? []).map(c => c.name),
     catalogLanguages: (server.catalog?.languages ?? []).map(l => l.name),

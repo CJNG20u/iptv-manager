@@ -461,11 +461,11 @@ class ApiTests(unittest.TestCase):
 
         def fake_selected(db, ch, item, mode, start, end):
             fetched = (engine.now() - timedelta(hours=1)).isoformat()
-            return {"slot": "entry"}, "fake-provider", fetched
+            return {start: ET.Element("programme")}, "fake-provider", fetched, ch["id"]
 
         with patch("backend.jobs.check_streams", side_effect=fake_check_streams), \
                 patch("backend.jobs.refresh_schedules", side_effect=fake_refresh_schedules), \
-                patch("backend.jobs.schedules.selected", side_effect=fake_selected):
+                patch("backend.jobs.schedules.selected_mapping", side_effect=fake_selected):
             jobs.execute(job)
 
         with store.database() as db:

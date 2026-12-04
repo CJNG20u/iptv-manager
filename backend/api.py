@@ -92,10 +92,12 @@ def with_epg(db, ch, start):
 def feed_detail(cid: str):
     start = engine.now()
     with database() as db:
+        db.execute("BEGIN")
         ch = channel_or_404(db, cid)
-        timeline, provider, _ = schedules.selected(db, ch, {}, "automatic", start, schedules.window(start, 3))
-        return {"channel": with_epg(db, ch, start), "programmes": [
-            schedules.programme(cid, timeline[slot], provider) for slot in sorted(timeline)]}
+        assessment = discovery.assess_epg(db, ch, start)
+        provider = schedules.provider_name(db, assessment.provider)
+        return {"channel": discovery.with_epg(db, ch, start, assessment), "programmes": [
+            schedules.programme(cid, assessment.schedule[slot], provider) for slot in sorted(assessment.schedule)]}
 
 
 @app.get("/healthz")
@@ -139,25 +141,45 @@ def state(include_activity: bool = True):
         db.execute("BEGIN")
         playlists = collect(db, "playlist")
         channels = {}
+        channel_assessments = {}
         programme_map = {}
+        coverage = []
         for pl in playlists:
             for item in pl["items"]:
                 cid = item["channelId"]
                 ch = channel(db, cid)
+                mode = pl.get("epgMatchingMode", "automatic")
                 if not ch:
+                    coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
+                                         status="missing", countryCode="", locked=False))
                     continue
                 if cid not in channels:
-                    channels[cid] = with_epg(db, ch, start)
-                schedule, provider, _ = schedules.selected(db, ch, item, pl.get("epgMatchingMode", "automatic"),
-                                                           start, schedules.window(start, 3))
-                timeline = [schedules.programme(cid, schedule[slot], provider) for slot in sorted(schedule)]
+                    channel_assessments[cid] = discovery.assess_epg(db, ch, start)
+                    channels[cid] = discovery.with_epg(db, ch, start, channel_assessments[cid])
+                config = item.get("epgOverride") or ch.get("epgOverride") or {}
+                assessment = (channel_assessments[cid] if mode == "automatic" and not item.get("epgOverride")
+                              else discovery.assess_epg(db, ch, start, item, mode))
+                provider = assessment.provider or config.get("providerId")
+                name = schedules.provider_name(db, provider) or config.get("providerName")
+                timeline = [schedules.programme(cid, assessment.schedule[slot], name)
+                            for slot in sorted(assessment.schedule)]
                 programme_map[item["itemId"]] = timeline
                 programme_map.setdefault(cid, timeline)
+                feed = ch.get("feed") or {}
+                country_codes = feed.get("countryCodes") or []
+                country = feed.get("countryCode") or (country_codes[0] if len(country_codes) == 1 else "")
+                coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
+                                     status=assessment.status, countryCode=country, providerId=provider,
+                                     providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
+                                                                or config.get("exactXmltvId")),
+                                     lastRefresh=assessment.fetched, locked=bool(config.get("locked"))))
+        provider_refresh = db.execute("SELECT MAX(successful) FROM epg_bulk_sources WHERE generation IS NOT NULL").fetchone()[0]
         return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
                     settings={**(get(db, "settings", "user") or {}),
                               "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
                               "authUsername": os.getenv("ADMIN_USERNAME", "admin")},
-                    programmesByChannel=programme_map, catalog=get(db, "settings", "catalog"),
+                    programmesByChannel=programme_map, epgCoverage=coverage, lastBulkEpgRefresh=provider_refresh,
+                    catalog=get(db, "settings", "catalog"),
                     **(activity_snapshot(db) if include_activity else {}))
 
 
@@ -176,6 +198,7 @@ def discover(countries: str = "", q: str = "", category: str = "All", language: 
              resolution: str = "All", include_international: bool = False, page: int = 0,
              sort: Literal["name_asc", "name_desc"] = "name_asc"):
     with database() as db:
+        db.execute("BEGIN")
         return catalog_query(db, countries, q, category, language, scope, stream_status, epg_status,
                              resolution, max(0, min(page, 2000)), include_international=include_international,
                              sort=sort)
@@ -186,6 +209,7 @@ def discover_ids(countries: str = "", q: str = "", category: str = "All", langua
                  scope: str = "All", stream_status: str = "All", epg_status: str = "All",
                  resolution: str = "All", include_international: bool = False):
     with database() as db:
+        db.execute("BEGIN")
         result = discovery.ids(db, dict(countries=countries, q=q, category=category, language=language,
                                         scope=scope, stream_status=stream_status, epg_status=epg_status,
                                         resolution=resolution, include_international=include_international))
@@ -216,7 +240,7 @@ def discovery_results(run_id: str, value: dict = Body(default={})):
     page = int(value.get("page", 0))
     page_size = int(value.get("pageSize", 50))
     select_all = bool(value.get("all", False))
-    if filter not in {"all", "working", "verified_epg", "verified_stream", "failed", "missing", "untested"}:
+    if filter not in {"all", "working", "verified_epg", "verified_stream", "failed", "missing", "potential", "untested"}:
         raise HTTPException(422, "Unsupported discovery result filter")
     page_size = 50 if select_all else max(1, min(page_size, 200))
     with database() as db:
@@ -233,7 +257,9 @@ def discovery_results(run_id: str, value: dict = Body(default={})):
         elif filter == "failed":
             results = [item for item in results if item.get("streamStatus") in discovery.FAILED_STREAMS]
         elif filter == "missing":
-            results = [item for item in results if not item.get("epgVerified")]
+            results = [item for item in results if not item.get("epgVerified") and item.get("epgStatus") != "potential"]
+        elif filter == "potential":
+            results = [item for item in results if item.get("epgStatus") == "potential"]
         elif filter == "untested":
             results = [item for item in results if item.get("streamStatus") == "not_tested"]
         if select_all:
@@ -472,6 +498,8 @@ def save_channel(cid: str, value: dict):
             ch["streamStatus"] = source["status"]
         ch.update({k: v for k, v in value.items() if k in allowed})
         put(db, "channel", ch)
+        if isinstance(value.get("epgOverride"), dict):
+            schedules.remember_verified_alias(db, ch, value["epgOverride"], engine.now())
     return ch
 
 

@@ -28,7 +28,7 @@ interface Props {
   onAddToPlaylist: (ids: string[]) => void;
 }
 
-type ResultFilter = 'all' | 'working' | 'verified_epg' | 'verified_stream' | 'failed' | 'missing' | 'untested';
+type ResultFilter = 'all' | 'working' | 'verified_epg' | 'verified_stream' | 'failed' | 'missing' | 'potential' | 'untested';
 
 const FILTER_LABELS: Record<ResultFilter, string> = {
   all: 'All results',
@@ -37,6 +37,7 @@ const FILTER_LABELS: Record<ResultFilter, string> = {
   verified_stream: 'Verified streams',
   failed: 'Failed streams',
   missing: 'Missing EPG',
+  potential: 'Potential EPG',
   untested: 'Untested',
 };
 
@@ -88,6 +89,7 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
     verified_stream: discovery.workingStreams,
     failed: discovery.failedStreams,
     missing: discovery.missingEpg,
+    potential: discovery.potentialEpg,
     untested: discovery.processed,
   }[filter];
   useLiveRefresh(key, String(resultRevision ?? 0), 0,
@@ -178,7 +180,8 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
           <h2 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
             Discovery results
           </h2>
-          <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
+          <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400"
+            title="Stream and EPG status are recorded at each feed’s last check.">
             {discovery.title} · {discovery.state ?? 'idle'}
           </p>
         </div>
@@ -253,6 +256,12 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
           <p className="text-neutral-500 dark:text-neutral-400">Failed streams</p>
           <p className="mt-1 font-mono tabular-nums text-rose-700 dark:text-rose-400">
             {discovery.failedStreams.toLocaleString()}
+          </p>
+        </div>
+        <div>
+          <p className="text-neutral-500 dark:text-neutral-400">Potential EPG</p>
+          <p className="mt-1 font-mono tabular-nums text-amber-700 dark:text-amber-400">
+            {(discovery.potentialEpg ?? 0).toLocaleString()}
           </p>
         </div>
         <div>
@@ -425,7 +434,7 @@ const ResultRows = React.memo(function ResultRows({ results, selected, toggle }:
               ) : (
                 <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
                   <AlertTriangle className="w-3.5 h-3.5" />
-                  No EPG
+                  {result.epgStatus === 'potential' ? 'Potential EPG' : 'No EPG'}
                 </span>
               )}
               {result.bothVerified && (

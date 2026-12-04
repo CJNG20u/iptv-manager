@@ -10,6 +10,7 @@ import {
   SearchCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { EpgCoverageDashboard } from '../components/EpgCoverageDashboard';
 import { formatRelativeTime } from '../components/ChannelVisuals';
 import { computePlaylistStats } from '../services/playlistSerializer';
 
@@ -17,6 +18,7 @@ export const Dashboard: React.FC = () => {
   const {
     channels,
     channelMap,
+    epgCoverage,
     playlists,
     deployments,
     logs,
@@ -38,10 +40,10 @@ export const Dashboard: React.FC = () => {
     const verifiedEpg = channels.filter((c) => c.epgStatus === 'verified').length;
     const partialEpg = channels.filter((c) => c.epgStatus === 'partial').length;
     const missingEpg = channels.filter((c) => c.epgStatus === 'missing').length;
-    const untestedEpg = channels.filter((c) => c.epgStatus === 'not_tested').length;
+    const potentialEpg = channels.filter((c) => c.epgStatus === 'not_tested' || c.epgStatus === 'potential').length;
     const channelsWithEpg = verifiedEpg + partialEpg;
     const overallEpgCoverage = totalChannels
-      ? Math.round(((verifiedEpg + partialEpg * 0.5) / totalChannels) * 100)
+      ? Math.round((verifiedEpg / totalChannels) * 100)
       : 0;
     const workingStreams = channels.filter((c) => c.streamStatus === 'verified').length;
     const unavailableStreams = channels.filter((c) => c.streamStatus === 'unavailable').length;
@@ -54,7 +56,7 @@ export const Dashboard: React.FC = () => {
       verifiedEpg,
       partialEpg,
       missingEpg,
-      untestedEpg,
+      potentialEpg,
       channelsWithEpg,
       overallEpgCoverage,
       workingStreams,
@@ -85,7 +87,7 @@ export const Dashboard: React.FC = () => {
     return Object.values(groups)
       .map((g) => ({
         ...g,
-        pct: g.total ? Math.round(((g.verified + g.partial * 0.5) / g.total) * 100) : 0,
+        pct: g.total ? Math.round((g.verified / g.total) * 100) : 0,
       }))
       .sort((a, b) => b.total - a.total || b.pct - a.pct)
       .slice(0, 8);
@@ -222,7 +224,7 @@ export const Dashboard: React.FC = () => {
               {stats.overallEpgCoverage}%
             </p>
             <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-              {stats.missingEpg + stats.untestedEpg} without verified EPG
+              {stats.missingEpg + stats.potentialEpg} without verified EPG
             </p>
           </div>
 
@@ -273,6 +275,8 @@ export const Dashboard: React.FC = () => {
         </div>
       </section>
 
+      <EpgCoverageDashboard />
+
       {/* Main Analytics Row: EPG Coverage Charts */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Left: Coverage Breakdown by Country / Category */}
@@ -280,7 +284,7 @@ export const Dashboard: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
-                EPG Coverage Breakdown
+                Catalog EPG Coverage Breakdown
               </h2>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
                 Verified and partial XMLTV coverage across top catalog groups
@@ -420,7 +424,7 @@ export const Dashboard: React.FC = () => {
 
             <div className="flex-1 w-full space-y-2.5 text-sm">
               <div className="flex items-center justify-between">
-                <span className="text-neutral-600 dark:text-neutral-400">Verified EPG (72h)</span>
+                <span className="text-neutral-600 dark:text-neutral-400">Verified EPG</span>
                 <span className="font-mono tabular-nums font-medium text-emerald-600 dark:text-emerald-400">
                   {stats.verifiedEpg}
                 </span>
@@ -438,9 +442,9 @@ export const Dashboard: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-neutral-600 dark:text-neutral-400">Not tested</span>
+                <span className="text-neutral-600 dark:text-neutral-400">Potential EPG</span>
                 <span className="font-mono tabular-nums font-medium text-neutral-500 dark:text-neutral-400">
-                  {stats.untestedEpg}
+                  {stats.potentialEpg}
                 </span>
               </div>
             </div>
@@ -510,7 +514,7 @@ export const Dashboard: React.FC = () => {
           ) : (
             <div className="divide-y divide-neutral-200 dark:divide-[#242930]">
               {playlists.slice(0, 5).map((pl) => {
-                const plStats = computePlaylistStats(pl, channelMap);
+                const plStats = computePlaylistStats(pl, channelMap, epgCoverage);
                 const linkedDeployment = deployments.find((d) => d.playlistId === pl.id);
                 return (
                   <div

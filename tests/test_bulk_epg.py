@@ -222,3 +222,111 @@ class BulkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             jobs.publish(job, deployment, playlist, [(feed, item)], now, [])
         self.assertEqual(client.get(root + "guide.xml").text, xml)
+        bulk_epg.stage(io.BytesIO(guide().replace(b">News<", b">Updated programme<")), "iptv-epg-mx", "next")
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='next' WHERE id='iptv-epg-mx'")
+        jobs.publish(job, deployment, playlist, [(feed, item)], now, [])
+        self.assertEqual(client.get(root + "playlist.m3u").text, m3u)
+        updated = client.get(root + "guide.xml").text
+        self.assertIn('<programme channel="permanent-id"', updated)
+        self.assertIn("<title>Updated programme</title>", updated)
+
+
+    def test_catalog_counts_and_details_depend_on_the_selected_usable_guide(self):
+        import json
+        from test_backend import TestClient
+        from backend.catalog import make_channel, stream
+        client = TestClient()
+        bulk_epg.stage(io.BytesIO(guide()), "iptv-epg-mx", "fixture")
+        def add(db, feed, name, **fields):
+            ch = make_channel(feed, name, [stream("https://example.org/live")],
+                              feed="SD", feedCountry={"code": "MX"}, **fields)
+            db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
+                       (feed, "MX", name, "MX", json.dumps(ch)))
+            return ch
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='fixture' WHERE id='iptv-epg-mx'")
+            add(db, "Example.mx@SD", "Example")
+            add(db, "Example.mx@East", "Example")
+            add(db, "Unrelated.mx@SD", "Unrelated")
+            db.execute("""INSERT INTO epg_bulk_channels VALUES ('iptv-epg-mx','fixture','Empty.mx',
+                          'Empty','empty','es')""")
+            add(db, "Empty.mx@SD", "Empty")
+            stale = add(db, "Stale.mx@SD", "Stale")
+            store.put(db, "channel", {**stale, "epgStatus": "verified"})
+        expected = {"verified": ["Example.mx@SD"], "potential": ["Empty.mx@SD", "Example.mx@East"],
+                    "missing": ["Stale.mx@SD", "Unrelated.mx@SD"]}
+        for status, ids in expected.items():
+            result = client.get("/api/v1/catalog", params={"countries": "MX", "epg_status": status}).json()
+            self.assertEqual(result["total"], len(ids))
+            self.assertCountEqual([row["id"] for row in result["channels"]], ids)
+            self.assertEqual(client.get("/api/v1/catalog/ids",
+                params={"countries": "MX", "epg_status": status}).json()["total"], len(ids))
+            for feed in ids:
+                detail = client.get(f"/api/v1/channels/{feed}").json()
+                self.assertEqual(detail["channel"]["epgStatus"], status)
+                self.assertEqual(bool(detail["programmes"]), status == "verified")
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_programmes SET stop=0")
+        self.assertEqual(client.get("/api/v1/catalog", params={"countries": "MX", "epg_status": "verified"}).json()["total"], 0)
+        self.assertEqual(client.get("/api/v1/catalog", params={"countries": "MX", "epg_status": "potential"}).json()["total"], 3)
+
+    def test_coverage_and_persistent_verified_alias_respect_playlist_overrides(self):
+        from backend import schedules
+        from backend.catalog import make_channel, stream
+        from test_backend import TestClient
+        client = TestClient()
+        now = engine.now()
+        bulk_epg.stage(io.BytesIO(guide()), "iptv-epg-mx", "fixture")
+        feed = make_channel("Example.mx@East", "Example East", [stream("https://example.org/live")],
+                            feed="East", scope="regional", feedCountry={"code": "MX"})
+        provider = "bulk:iptv-epg-mx"
+        locked = dict(providerId=provider, providerChannelId="Example.mx",
+                      selectedSuggestionId=schedules.identity(provider, "Example.mx", feed["id"]),
+                      approved=True, locked=True)
+        old = {**locked, "providerChannelId": "expired", "selectedSuggestionId":
+               schedules.identity(provider, "expired", feed["id"])}
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='fixture',successful=? WHERE id='iptv-epg-mx'", (now.isoformat(),))
+            store.put(db, "channel", feed)
+            store.put(db, "playlist", dict(id="playlist", items=[
+                dict(itemId="locked", channelId=feed["id"], epgOverride=locked),
+                dict(itemId="expired", channelId=feed["id"], epgOverride=old),
+                dict(itemId="disabled", channelId=feed["id"], enabled=False),
+            ]))
+        self.assertEqual(client.put(f"/api/v1/channels/{feed['id']}", json={"epgOverride": locked}).status_code, 200)
+        self.assertEqual(client.put(f"/api/v1/channels/{feed['id']}", json={"epgOverride": {}}).status_code, 200)
+        state = client.get("/api/v1/state").json()
+        self.assertEqual(state["channels"][0]["epgStatus"], "verified")
+        self.assertEqual(state["lastBulkEpgRefresh"], now.isoformat())
+        rows = {row["itemId"]: row for row in state["epgCoverage"]}
+        self.assertEqual(set(rows), {"locked", "expired", "disabled"})
+        self.assertEqual(rows["locked"]["providerId"], provider)
+        self.assertEqual(rows["locked"]["xmltvId"], "Example.mx")
+        self.assertEqual(rows["locked"]["status"], "verified")
+        self.assertEqual(rows["expired"]["status"], "potential")
+        self.assertEqual(rows["expired"]["xmltvId"], "expired")
+        exact = guide().replace(b'Example.mx', b'Example.mx@East').replace(b'>News<', b'>Exact feed<')
+        bulk_epg.stage(io.BytesIO(exact), "iptv-epg-mx", "fixture")
+        with store.database() as db:
+            current = store.channel(db, feed["id"])
+            end = schedules.window(now, 3)
+            _, _, _, auto_key = schedules.selected_mapping(db, current, {}, "automatic", now, end)
+            _, _, _, locked_key = schedules.selected_mapping(db, current, {"epgOverride": locked}, "automatic", now, end)
+            self.assertEqual(auto_key, "Example.mx@East")
+            self.assertEqual(locked_key, "Example.mx")
+
+
+    def test_source_defaults_and_successful_refresh_interval(self):
+        import json
+        with store.database() as db:
+            rows = db.execute("SELECT url,body FROM epg_bulk_sources ORDER BY id").fetchall()
+        self.assertEqual([row["url"] for row in rows], [
+            "https://iptv-epg.org/files/epg-mx.xml", "https://iptv-epg.org/files/epg-us.xml.gz"])
+        self.assertEqual([json.loads(row["body"])["intervalHours"] for row in rows], [4, 4])
+        start = time.time()
+        with patch.object(bulk_epg, "download_file", side_effect=lambda url, output, **kw: (200, output.write(guide()), {})):
+            self.assertTrue(bulk_epg.refresh(bulk_epg.claim()))
+        with store.database() as db:
+            row = db.execute("SELECT next FROM epg_bulk_sources WHERE id='iptv-epg-mx'").fetchone()
+        self.assertAlmostEqual(row["next"] - start, 4 * 3600, delta=2)
