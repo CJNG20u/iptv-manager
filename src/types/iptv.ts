@@ -319,7 +319,7 @@ export type JobType =
   | 'playlist_validation'
   | 'smart_epg_matching';
 
-export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'paused';
 
 export interface BackgroundJob {
   id: string;
@@ -335,6 +335,63 @@ export interface BackgroundJob {
   relatedId?: string;
   summary?: string;
   deduplicated?: boolean;
+}
+
+export interface DiscoveryPreview {
+  mode: 'selected' | 'filters';
+  kind: 'find_working_channels' | 'channel_discovery';
+  batchSize: number;
+  exhaustive: boolean;
+  total: number;
+  withStreams: number;
+  withEpgMappings: number;
+  alreadyVerified: number;
+  excluded: number;
+  eligible: number;
+  batches: number;
+  eligibleIdsCount: number;
+}
+
+export interface DiscoverySummary {
+  runId: string;
+  jobId?: string;
+  kind?: 'find_working_channels' | 'channel_discovery';
+  title?: string;
+  state?: 'active' | 'paused' | 'done' | 'cancelled';
+  scope?: Record<string, unknown>;
+  batchSize: number;
+  currentBatch: number;
+  totalBatches: number;
+  eligible: number;
+  processed: number;
+  workingStreams: number;
+  verifiedEpg: number;
+  bothVerified: number;
+  failedStreams: number;
+  missingEpg: number;
+  cachedReused: number;
+  remaining: number;
+  progress: number;
+  provider: string;
+  elapsedMs: number;
+  estimatedRemainingMs?: number | null;
+  updatedAt?: string;
+}
+
+export interface DiscoveryResult {
+  id: string;
+  name: string;
+  countryCode: string;
+  countryFlag: string;
+  category: string;
+  streamStatus: StreamStatus;
+  streamVerified: boolean;
+  epgStatus: EpgStatus;
+  epgVerified: boolean;
+  bothVerified: boolean;
+  cached: boolean;
+  provider: string;
+  checkedAt: string;
 }
 
 export type LogSeverity = 'info' | 'success' | 'warning' | 'error';

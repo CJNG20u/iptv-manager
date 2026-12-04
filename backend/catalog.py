@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .network import download
 from .store import database, put, timestamp
-from . import cancellation
+from . import cancellation, discovery
 
 BASE = "https://iptv-org.github.io/api/"
 RESOLUTIONS = {"4K", "1080p", "720p", "576i", "480p"}
@@ -90,6 +90,7 @@ def refresh(cancelled=None):
     regions = {row["code"]: row["name"] for row in data["regions"]}
     channels = {row["id"]: row for row in data["channels"]}
     logos = {(row["channel"], row["feed"]): row["url"] for row in data["logos"] if row["in_use"]}
+    mapped = discovery.potential_feed_ids()
     streams = defaultdict(dict)
     for row in data["streams"]:
         if not row["channel"] or not row["feed"] or urlsplit(row["url"]).scheme not in {"http", "https"}:
@@ -123,13 +124,14 @@ def refresh(cancelled=None):
                              logo=logos.get((cid, fid), logos.get((cid, None))), primary=feed["is_main"])
         value["categories"] = [categories[c] for c in item["categories"] if c in categories]
         rows.append((value["id"], code, value["name"], ",".join(feed_codes),
-                      int(not feed_codes), json.dumps(value)))
+                      int(not feed_codes), int(value["id"] in mapped), json.dumps(value)))
     cancellation.check(cancelled)
     with database() as db:
         db.execute("DELETE FROM catalog")
-        db.executemany("INSERT INTO catalog (id,country,name,feed_countries,feed_international,body) "
-                       "VALUES (?,?,?,?,?,?)", rows)
+        db.executemany("INSERT INTO catalog "
+                       "(id,country,name,feed_countries,feed_international,epg_mapped,body) "
+                       "VALUES (?,?,?,?,?,?,?)", rows)
         put(db, "settings", {"refreshed": timestamp(), "countries": data["countries"],
                             "categories": data["categories"], "languages": data["languages"],
-                            "regions": data["regions"], "schemaVersion": 3}, "catalog")
+                            "regions": data["regions"], "schemaVersion": 4}, "catalog")
     return len(rows)

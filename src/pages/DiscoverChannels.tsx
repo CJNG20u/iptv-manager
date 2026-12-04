@@ -29,12 +29,14 @@ import {
 } from '../components/ChannelVisuals';
 import { useApp } from '../context/AppContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { DiscoveryResultsPanel } from '../components/DiscoveryResultsPanel';
 import { getChannelCurrentAndNext } from '../services/programmes';
 import { apiClient, request } from '../services/apiClient';
 import {
   Channel,
   ChannelCategory,
   ChannelScope,
+  DiscoveryPreview,
   EpgStatus,
   StreamResolution,
   StreamStatus,
@@ -56,6 +58,10 @@ export const DiscoverChannels: React.FC = () => {
     runFindMissingEpgJob,
     runDiscoverChannelsWithEpgJob,
     runFindWorkingChannelsWithEpg,
+    pauseDiscovery,
+    resumeDiscovery,
+    fetchDiscoveryResults,
+    discovery,
     cancelJob,
     setSelectedPlaylistId,
     setActivePage,
@@ -75,6 +81,8 @@ export const DiscoverChannels: React.FC = () => {
   const [selectedStreamFilter, setSelectedStreamFilter] = useState<'All' | 'available' | StreamStatus>('All');
   const [selectedScope, setSelectedScope] = useState<'All' | ChannelScope>('All');
   const [includeInternational, setIncludeInternational] = useState(settings.includeInternationalFeeds);
+  const [batchSize, setBatchSize] = useState<25 | 50 | 100>(50);
+  const [exhaustiveDiscovery, setExhaustiveDiscovery] = useState(false);
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
 
   // Selection & modals
@@ -226,40 +234,85 @@ export const DiscoverChannels: React.FC = () => {
     pushToast(`Selected ${matching.length} channels in ${cat}`, 'info');
   };
 
-  const handleFindChannelsWithEpg = async () => {
-    if (total === 0 || discoverySearchActive || preparingDiscoverySearch) return;
+  const formatDiscoveryPreview = (preview: DiscoveryPreview) => {
+    const countriesLabel = selectedCountries.length
+      ? selectedCountries.join(', ')
+      : 'All selected countries';
+    const categoryLabel = selectedCategory === 'All' ? 'All categories' : selectedCategory;
+    const languageLabel = selectedLanguage === 'All' ? 'All languages' : selectedLanguage;
+    const resolutionLabel = selectedResolution === 'All' ? 'All resolutions' : selectedResolution;
+    const regionLabel = selectedScope === 'All' ? 'All regions' : selectedScope;
+    return [
+      `Scope: ${preview.mode === 'selected' ? 'Selected feeds' : 'All matching feeds'}`,
+      `Countries: ${countriesLabel}`,
+      `Categories: ${categoryLabel}`,
+      `Languages: ${languageLabel}`,
+      `Resolutions: ${resolutionLabel}`,
+      `Regional filter: ${regionLabel}`,
+      `Total matching feeds: ${preview.total.toLocaleString()}`,
+      `Feeds with stream URLs: ${preview.withStreams.toLocaleString()}`,
+      `Feeds with potential EPG mappings: ${preview.withEpgMappings.toLocaleString()}`,
+      `Already verified feeds: ${preview.alreadyVerified.toLocaleString()}`,
+      `Excluded feeds: ${preview.excluded.toLocaleString()}`,
+      `Remaining eligible feeds: ${preview.eligible.toLocaleString()}`,
+      `Batches: ${preview.batches.toLocaleString()}`,
+      `Configured batch size: ${preview.batchSize}`,
+      preview.exhaustive ? 'Exhaustive discovery: enabled' : 'Exhaustive discovery: disabled',
+    ].join('\n');
+  };
+
+  const requestDiscoveryPreview = async (
+    kind: 'channel_discovery' | 'find_working_channels',
+    title: string,
+    start: (preview: DiscoveryPreview) => void,
+  ) => {
+    if (preparingDiscoverySearch) return;
     setPreparingDiscoverySearch(true);
     try {
-      const params = new URLSearchParams(query);
-      params.set('epg_status', 'potential');
-      const filters = { ...activeFilters, epg_status: 'potential' };
-      const result = await apiClient.matchingIds(params.toString());
-      if (result.ids.length === 0) {
-        pushToast('No potential EPG mappings match these filters', 'info');
-        return;
-      }
-      confirmLargeSearch('Finding channels with EPG', result.ids.length, () => {
-        runDiscoverChannelsWithEpgJob(selectedCountries, selectedCategory, filters,
-          `Find channels with EPG (${result.ids.length.toLocaleString()})`);
-        setSelectedEpgFilter('verified');
-      }, 'Start EPG search');
+      const preview = await request<DiscoveryPreview>('/discovery/preview', 'POST', {
+        type: kind,
+        filters: activeFilters,
+        batchSize,
+        exhaustive: exhaustiveDiscovery,
+      });
+      setPendingSearch({
+        title: `Confirm ${title}`,
+        description: formatDiscoveryPreview(preview),
+        confirmLabel: 'Start discovery',
+        start: () => start(preview),
+      });
     } catch (error) {
-      pushToast('Could not count matching feeds', 'error', error instanceof Error ? error.message : String(error));
+      pushToast('Could not prepare discovery', 'error', error instanceof Error ? error.message : String(error));
     } finally {
       setPreparingDiscoverySearch(false);
     }
   };
 
+  const handleFindChannelsWithEpg = () => {
+    if (discoverySearchActive) return;
+    requestDiscoveryPreview('channel_discovery', 'EPG-only discovery', (preview) => {
+      runDiscoverChannelsWithEpgJob(
+        selectedCountries,
+        selectedCategory,
+        activeFilters,
+        `Find channels with EPG (${preview.eligible.toLocaleString()} feeds)`,
+        batchSize,
+        exhaustiveDiscovery,
+      );
+    });
+  };
+
   const handleFindWorkingChannels = () => {
-    if (total === 0 || workingSearchActive) return;
-    confirmLargeSearch('Finding working channels with verified EPG', total, () => {
+    if (workingSearchActive) return;
+    requestDiscoveryPreview('find_working_channels', 'working channels with EPG', (preview) => {
       runFindWorkingChannelsWithEpg(
         activeFilters,
-        `Find working channels with EPG in ${total} feeds`
+        `Find working channels with EPG (${preview.eligible.toLocaleString()} feeds)`,
+        [],
+        batchSize,
+        exhaustiveDiscovery,
       );
-      setSelectedEpgFilter('verified');
-      setSelectedStreamFilter('verified');
-    }, 'Start validation');
+    });
   };
 
   const handleTestAllFiltered = () => {
@@ -350,17 +403,21 @@ export const DiscoverChannels: React.FC = () => {
             <span>
               {preparingDiscoverySearch
                 ? 'Counting matching feeds…'
-                : `Find Channels with EPG (${total.toLocaleString()})`}
+                : `Find Channels with EPG — all matching (${total.toLocaleString()})`}
             </span>
           </button>
           <button
             onClick={handleFindWorkingChannels}
-            disabled={total === 0 || workingSearchActive}
+            disabled={total === 0 || workingSearchActive || preparingDiscoverySearch}
             className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border border-emerald-600/50 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
-            title={workingSearchActive ? 'A working-channel search is already queued or running' : 'Validate both verified schedule availability and actual stream playback for the active filters'}
+            title={workingSearchActive ? 'A working-channel search is already queued or running' : 'Validate both verified schedule availability and actual stream playback for every matching feed across all pages'}
           >
             <Play className="w-4 h-4" />
-            <span>Find Working Channels with EPG ({total.toLocaleString()})</span>
+            <span>
+              {preparingDiscoverySearch
+                ? 'Counting eligible feeds…'
+                : `Find Working Channels with EPG — all matching (${total.toLocaleString()})`}
+            </span>
           </button>
 
           {/* View Switcher */}
@@ -422,6 +479,13 @@ export const DiscoverChannels: React.FC = () => {
           </div>
         </div>
       )}
+
+      <DiscoveryResultsPanel
+        discovery={discovery}
+        jobs={jobs}
+        onSelectAll={ids => setSelectedIds(new Set(ids))}
+        onAddToPlaylist={ids => setAddModalChannelIds(ids)}
+      />
 
       {/* Filter Panel */}
       <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-4 space-y-4">
@@ -653,6 +717,27 @@ export const DiscoverChannels: React.FC = () => {
               className="w-3.5 h-3.5 rounded accent-emerald-600"
             />
             <span>Include international feeds</span>
+          </label>
+
+          <select
+            aria-label="Discovery batch size"
+            value={batchSize}
+            onChange={(e) => setBatchSize(Number(e.target.value) as 25 | 50 | 100)}
+            className="px-2.5 py-1.5 text-xs rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038] text-neutral-700 dark:text-neutral-300"
+          >
+            <option value={25}>Batch: 25 feeds</option>
+            <option value={50}>Batch: 50 feeds</option>
+            <option value={100}>Batch: 100 feeds</option>
+          </select>
+
+          <label className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-lg border border-neutral-200 dark:border-[#2A3038] text-neutral-700 dark:text-neutral-300 cursor-pointer select-none whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={exhaustiveDiscovery}
+              onChange={(event) => setExhaustiveDiscovery(event.target.checked)}
+              className="w-3.5 h-3.5 rounded accent-emerald-600"
+            />
+            <span>Exhaustive discovery</span>
           </label>
 
           <div className="flex-1" />
@@ -1231,7 +1316,9 @@ export const DiscoverChannels: React.FC = () => {
               onClick={() => runFindWorkingChannelsWithEpg(
                 { ...activeFilters, epg_status: 'All', stream_status: 'All' },
                 `Find working channels with EPG among ${selectedArray.length} selected`,
-                selectedArray
+                selectedArray,
+                batchSize,
+                exhaustiveDiscovery
               )}
               className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/15 text-neutral-100 transition-colors whitespace-nowrap"
             >

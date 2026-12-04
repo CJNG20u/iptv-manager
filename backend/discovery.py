@@ -1,8 +1,9 @@
-"""Shared catalog filtering and EPG serialization for discovery and jobs."""
+"""Shared catalog filtering, EPG serialization and discovery scope helpers."""
 import json
 import math
 
 from . import engine, schedules
+from .store import get
 
 EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
 FAILED_STREAMS = ("unavailable", "timeout", "unsupported", "authentication_required")
@@ -10,6 +11,11 @@ FAILED_STREAMS = ("unavailable", "timeout", "unsupported", "authentication_requi
 
 def feed_id(ch):
     return ch.get("sourceFeedId") or ch["id"]
+
+
+def potential_feed_ids():
+    """Feed IDs with at least one exact provider mapping."""
+    return {feed for site in schedules.provider_index().values() for feed in site}
 
 
 def _programme_summary(schedule, cid, provider, start):
@@ -21,6 +27,24 @@ def _programme_summary(schedule, cid, provider, start):
     return programmes, current, upcoming
 
 
+def coverage_hours(schedule):
+    """Union of programme intervals so overlapping providers are not double counted."""
+    intervals = sorted((slot, engine.xmltv_time(entry.attrib["stop"]))
+                      for slot, entry in schedule.items() if slot < engine.xmltv_time(entry.attrib["stop"]))
+    if not intervals:
+        return 0.0
+    total = 0
+    start, end = intervals[0]
+    for begin, stop in intervals[1:]:
+        if begin <= end:
+            end = max(end, stop)
+        else:
+            total += (end - start).total_seconds()
+            start, end = begin, stop
+    total += (end - start).total_seconds()
+    return round(total / 3600, 1)
+
+
 def with_epg(db, ch, start):
     feed = feed_id(ch)
     choices = schedules.mappings(feed)
@@ -28,8 +52,7 @@ def with_epg(db, ch, start):
     schedule, provider, fetched = schedules.selected(
         db, ch, {}, "automatic", start, schedules.window(start, 3))
     programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider, start)
-    hours = round(sum((engine.xmltv_time(entry.attrib["stop"]) - slot).total_seconds()
-                      for slot, entry in schedule.items()) / 3600, 1)
+    hours = coverage_hours(schedule)
     mapping = next((row for site, row in choices if site == provider), None)
     key = mapping.get("site_id") if mapping is not None else config.get("providerChannelId")
     full_id = schedules.identity(provider, key, feed) if mapping is not None else config.get("selectedSuggestionId")
@@ -64,20 +87,41 @@ def normalise(filters):
     return value
 
 
-def _where(filters):
+def discovery_filters(filters):
+    """Discovery scope ignores result-only EPG/stream display filters."""
+    value = normalise(filters)
+    value["epg_status"] = "All"
+    value["stream_status"] = "All"
+    return value
+
+
+def _region_codes(db, countries):
+    if not countries:
+        return []
+    meta = get(db, "settings", "catalog") or {}
+    relevant = set()
+    for region in meta.get("regions", []):
+        if any(country in region.get("countries", []) for country in countries):
+            relevant.add(region["code"])
+    return sorted(relevant)
+
+
+def _where(db, filters):
     f = normalise(filters)
     clauses, values = ["1=1"], []
     if f["countries"]:
+        selected = "(" + " OR ".join(
+            "instr(','||c.feed_countries||',', ?)>0" for _ in f["countries"]) + ")"
+        values.extend(f",{code}," for code in f["countries"])
         if f["include_international"]:
-            # The explicit opt-in widens discovery beyond the selected feed
-            # countries instead of silently mixing foreign feeds into the
-            # default result set.
-            pass
-        else:
-            clauses.append("(" + " OR ".join(
-                "instr(','||c.feed_countries||',', ?)>0" for _ in f["countries"]) + ")")
-            values.extend(f",{code}," for code in f["countries"])
-    if not f["include_international"]:
+            regions = _region_codes(db, f["countries"])
+            if regions:
+                selected = (f"({selected} OR (c.feed_international=1 AND EXISTS ("
+                            "SELECT 1 FROM json_each(c.body,'$.feed.regionCodes') WHERE value IN (" +
+                            ",".join("?" for _ in regions) + "))))")
+                values.extend(regions)
+        clauses.append(selected)
+    elif not f["include_international"]:
         clauses.append("c.feed_international=0")
     if f["q"]:
         clauses.append("instr(lower(c.name || ' ' || c.id), lower(?))>0")
@@ -106,11 +150,21 @@ def _where(filters):
     if f["language"] != "All":
         clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
         values.append(f["language"])
+    if f["epg_status"] == "potential":
+        clauses.append("c.epg_mapped=1")
+    elif f["epg_status"] in {"verified", "has_epg"}:
+        statuses = ("verified",) if f["epg_status"] == "verified" else ("verified", "partial")
+        clauses.append("json_extract(COALESCE(d.body,c.body),'$.epgStatus') IN (" +
+                       ",".join("?" for _ in statuses) + ")")
+        values.extend(statuses)
+    elif f["epg_status"] != "All":
+        clauses.append("json_extract(COALESCE(d.body,c.body),'$.epgStatus')=?")
+        values.append(f["epg_status"])
     return " AND ".join(clauses), values, f
 
 
 def _rows(db, filters, limit=None, offset=0):
-    where, values, f = _where(filters)
+    where, values, f = _where(db, filters)
     sql = ("SELECT c.body, COALESCE(d.body,c.body) FROM catalog c "
            "LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id WHERE " + where +
            " ORDER BY c.name,c.id")
@@ -129,51 +183,95 @@ def _load(row):
 
 
 def _count(db, filters):
-    where, values, _ = _where(filters)
+    where, values, _ = _where(db, filters)
     return db.execute("SELECT COUNT(*) FROM catalog c LEFT JOIN documents d "
                       "ON d.kind='channel' AND d.id=c.id WHERE " + where, values).fetchone()[0]
 
 
-def _allowed(ch, epg_status):
-    if epg_status == "potential":
-        return bool(ch.get("potentialEpg"))
-    if epg_status in {"verified", "has_epg"}:
-        return ch.get("epgStatus") == "verified"
-    return ch.get("epgStatus") == epg_status
+def _ids(db, filters):
+    where, values, _ = _where(db, filters)
+    return [row[0] for row in db.execute(
+        "SELECT c.id FROM catalog c LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id "
+        "WHERE " + where + " ORDER BY c.name,c.id", values)]
 
 
 def query(db, filters, page=0, limit=50):
-    start = engine.now()
     page = max(0, page)
     f = normalise(filters)
-    if f["epg_status"] == "All":
-        total = _count(db, f)
-        rows, values, _ = _rows(db, f, limit, page * limit)
-        channels = [with_epg(db, _load(row), start) for row in rows]
-    else:
-        rows, _, _ = _rows(db, f)
-        matches = []
-        for row in rows:
-            ch = with_epg(db, _load(row), start)
-            if _allowed(ch, f["epg_status"]):
-                matches.append(ch)
-        total = len(matches)
-        channels = matches[page * limit:(page + 1) * limit]
+    total = _count(db, f)
+    rows, values, _ = _rows(db, f, limit, page * limit)
+    start = engine.now()
+    channels = [with_epg(db, _load(row), start) for row in rows]
     pages = math.ceil(total / limit) if limit else 0
     return {"channels": channels, "more": (page + 1) * limit < total, "total": total,
             "page": page, "pageSize": limit, "pages": pages}
 
 
 def ids(db, filters, limit=None):
-    start = engine.now()
     f = normalise(filters)
-    rows, _, _ = _rows(db, f)
-    out = []
-    for row in rows:
-        body = _load(row)
-        if f["epg_status"] != "All" and not _allowed(with_epg(db, body, start), f["epg_status"]):
-            continue
-        out.append(body["id"])
-        if limit and len(out) >= limit:
-            break
-    return out
+    result = _ids(db, f)
+    return result[:limit] if limit else result
+
+
+def _count_with(db, filters, extra):
+    value = dict(filters)
+    value.update(extra)
+    return _count(db, value)
+
+
+def scope(db, filters, kind, selected_ids=None, batch_size=50, exhaustive=False):
+    """Build a stable discovery scope with eligibility counts and feed IDs."""
+    f = discovery_filters(filters)
+    if selected_ids:
+        selected_ids = list(dict.fromkeys(selected_ids))
+        if not selected_ids:
+            raise ValueError("Select at least one feed")
+        placeholders = ",".join("?" for _ in selected_ids)
+        base = discovery_filters({})
+        base["include_international"] = True
+
+        def selected_count(extra=None):
+            where, values, _ = _where(db, base)
+            sql = ("SELECT COUNT(*) FROM catalog c LEFT JOIN documents d "
+                   "ON d.kind='channel' AND d.id=c.id WHERE c.id IN (" + placeholders + ") AND " + where)
+            return db.execute(sql, [*selected_ids, *values]).fetchone()[0]
+
+        total = len(selected_ids)
+        with_streams = selected_count({"stream_status": "available"})
+        with_epg = selected_count({"epg_status": "potential"})
+        already = selected_count({"stream_status": "verified", "epg_status": "verified"})
+        eligible = selected_ids
+    else:
+        if not any((f["countries"], f["category"] != "All", f["language"] != "All",
+                    f["resolution"] != "All", f["scope"] != "All", f["q"])):
+            raise ValueError("Select at least one country, category, language, resolution, region or search filter")
+        base = f
+        total = _count(db, base)
+        with_streams = _count_with(db, base, {"stream_status": "available"})
+        with_epg = _count_with(db, base, {"epg_status": "potential"})
+        already = _count_with(db, base, {"stream_status": "verified", "epg_status": "verified"})
+        eligible_filters = dict(base)
+        if kind == "find_working_channels":
+            eligible_filters["stream_status"] = "available"
+            if not exhaustive:
+                eligible_filters["epg_status"] = "potential"
+        elif not exhaustive:
+            eligible_filters["epg_status"] = "potential"
+        eligible = _ids(db, eligible_filters)
+    excluded = max(0, total - len(eligible))
+    batches = math.ceil(len(eligible) / batch_size) if eligible else 0
+    return {
+        "mode": "selected" if selected_ids else "filters",
+        "filters": f,
+        "kind": kind,
+        "batchSize": batch_size,
+        "exhaustive": exhaustive,
+        "total": total,
+        "withStreams": with_streams,
+        "withEpgMappings": with_epg,
+        "alreadyVerified": already,
+        "excluded": excluded,
+        "eligible": len(eligible),
+        "batches": batches,
+        "eligibleIds": eligible,
+    }

@@ -18,6 +18,8 @@ import {
   Channel,
   ChannelEpgMappingConfig,
   Deployment,
+  DiscoveryResult,
+  DiscoverySummary,
   EpgMatchSuggestion,
   EpgProgramme,
   EpgProviderMatch,
@@ -67,6 +69,7 @@ interface AppContextValue {
   playlists: Playlist[];
   deployments: Deployment[];
   jobs: BackgroundJob[];
+  discovery: DiscoverySummary | null;
   logs: ActivityLogEntry[];
   settings: AppSettings;
   toasts: ToastMessage[];
@@ -130,8 +133,12 @@ interface AppContextValue {
   // Bulk background jobs (continue running across page switches)
   runBulkStreamValidation: (channelIds: string[], label?: string, filters?: Record<string, unknown>) => string;
   runFindMissingEpgJob: (channelIds?: string[], label?: string, filters?: Record<string, unknown>) => string;
-  runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>, label?: string) => string;
-  runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[]) => string;
+  runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>, label?: string, batchSize?: number, exhaustive?: boolean) => string;
+  runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[], batchSize?: number, exhaustive?: boolean) => string;
+  pauseDiscovery: (runId: string) => void;
+  resumeDiscovery: (runId: string) => void;
+  fetchDiscoveryResults: (runId: string, filter: string, page?: number, pageSize?: number, selectAll?: boolean) =>
+    Promise<{ runId: string; filter: string; total: number; results: DiscoveryResult[]; page?: number; pageSize?: number }>;
   cancelJob: (jobId: string) => void;
   cancelAllSearches: () => void;
   clearJobHistory: () => void;
@@ -197,7 +204,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const defaults: AppSettings = {
     theme: 'system', apiMode: 'backend', apiBasePath: '/api/v1', serverBaseUrl: window.location.origin,
     defaultCountryCode: '', defaultLanguage: 'All', defaultEpgDurationDays: 3,
-    autoRefreshIntervalHours: 12, streamValidationTimeoutSec: 8, concurrentValidationLimit: 1,
+    autoRefreshIntervalHours: 12, streamValidationTimeoutSec: 8, concurrentValidationLimit: 2,
     includeInternationalFeeds: false,
     epgMatchingMode: 'automatic', authEnabled: false, authUsername: 'admin',
     epgProviders: [], lastAutoRefreshAt: '', nextScheduledRefreshAt: '',
@@ -211,6 +218,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logs: ActivityLogEntry[];
     programmesByChannel: Record<string, EpgProgramme[]>;
     catalog?: { countries: CountryInfo[]; categories: {name: string}[]; languages: {name: string}[] };
+    discovery?: DiscoverySummary | null;
   };
   const [server, setServer] = useState<ServerState>({
     channels: [], playlists: [], deployments: [], settings: {}, jobs: [], logs: [], programmesByChannel: {},
@@ -420,6 +428,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     catalogCategories: (server.catalog?.categories ?? []).map(c => c.name),
     catalogLanguages: (server.catalog?.languages ?? []).map(l => l.name),
     rememberChannels, deployments: server.deployments, jobs: server.jobs,
+    discovery: server.discovery ?? null,
     logs: server.logs.filter(log => !dismissedLogs.current.has(log.id)),
     settings, toasts, pushToast, dismissToast, addLog, clearLogs, testChannelStream, findChannelEpg,
     selectChannelStream: (cid, sid) => setChannel(cid, { selectedStreamId: sid }),
@@ -463,10 +472,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'stream_validation', title, filters ? { ids, filters } : { ids }),
     runFindMissingEpgJob: (ids = channels.map(c => c.id), title = 'Retrieve EPG', filters) => startJob(
       'epg_retrieval', title, filters ? { ids, filters } : { ids }),
-    runDiscoverChannelsWithEpgJob: (countries, category, filters, label = 'Find channels with EPG') => startJob(
-      'channel_discovery', label, filters ? { filters } : { countries, category }),
-    runFindWorkingChannelsWithEpg: (filters, title = 'Find working channels with EPG', ids = []) =>
-      startJob('find_working_channels', title, { filters, ids }),
+    runDiscoverChannelsWithEpgJob: (countries, category, filters, label = 'Find channels with EPG',
+                                     batchSize = 50, exhaustive = false) => startJob(
+      'channel_discovery', label, { filters, batchSize, exhaustive }),
+    runFindWorkingChannelsWithEpg: (filters, title = 'Find working channels with EPG', ids = [],
+                                    batchSize = 50, exhaustive = false) => startJob(
+      'find_working_channels', title, { filters, ids, batchSize, exhaustive }),
+    pauseDiscovery: runId => mutate(() =>
+      request(`/discovery/${encodeURIComponent(runId)}/pause`, 'POST', {})),
+    resumeDiscovery: runId => mutate(() =>
+      request(`/discovery/${encodeURIComponent(runId)}/resume`, 'POST', {})),
+    fetchDiscoveryResults: (runId, filter, page = 0, pageSize = 50, selectAll = false) =>
+      request(`/discovery/${encodeURIComponent(runId)}/results`, 'POST', {
+        filter, page, pageSize, all: selectAll,
+      }),
     cancelJob: id => mutate(async () => {
       await request(`/jobs/${encodeURIComponent(id)}`, 'DELETE', {});
       pushToast('Job cancelled', 'info');

@@ -1,9 +1,11 @@
 import asyncio
 import base64
 import gzip
+import json
 import os
 import re
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +15,7 @@ from xml.etree import ElementTree as ET
 from defusedxml.common import EntitiesForbidden
 from httpx import ASGITransport, AsyncClient
 
-from backend import cancellation, engine, jobs, schedules, store
+from backend import cancellation, discovery, engine, jobs, schedules, store
 from backend.api import app
 from backend.catalog import broadcast_countries, make_channel, stream
 from backend.network import FetchError, endpoint
@@ -43,7 +45,7 @@ def timeline(feed, entries):
     return ET.tostring(root)
 
 
-def catalog_channel(feed, name, channel_country="US", feed_country="US", international=False):
+def catalog_channel(feed, name, channel_country="US", feed_country="US", international=False, epg_mapped=True):
     country = {"code": channel_country, "name": {"US": "USA", "MX": "Mexico", "NL": "Netherlands"}.get(
         channel_country, channel_country), "flag": ""}
     feed_info = {} if not feed_country else {
@@ -52,6 +54,7 @@ def catalog_channel(feed, name, channel_country="US", feed_country="US", interna
     ch = make_channel(feed, name, [stream(f"https://example.org/{feed}")], country=country,
                       feed="SD", feedCountry=feed_info, feedCountryCodes=[feed_country] if feed_country else [],
                       feedInternational=international)
+    ch["feed"]["epgMapped"] = epg_mapped
     return ch
 
 
@@ -72,6 +75,15 @@ class ScheduleTests(unittest.TestCase):
                                           instant, instant+timedelta(days=1))
         engine.apply_verified_delay(original, {delayed}, instant, instant+timedelta(days=1))
         self.assertEqual(next(iter(original[delayed])), next(iter(original[primary]))+timedelta(hours=1))
+
+    def test_guide_coverage_union_does_not_double_count_overlaps(self):
+        instant = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        first = ET.Element("programme", start=(instant).strftime("%Y%m%d%H%M%S %z"),
+                           stop=(instant + timedelta(hours=2)).strftime("%Y%m%d%H%M%S %z"))
+        second = ET.Element("programme", start=(instant + timedelta(hours=1)).strftime("%Y%m%d%H%M%S %z"),
+                            stop=(instant + timedelta(hours=3)).strftime("%Y%m%d%H%M%S %z"))
+        schedule = {instant: first, instant + timedelta(hours=1): second}
+        self.assertEqual(discovery.coverage_hours(schedule), 3.0)
 
     def test_feed_broadcast_area_countries(self):
         valid = {"US", "MX", "NL", "PT", "MZ", "AO", "CV", "UK"}
@@ -226,14 +238,169 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/v1/deployments/test/restore/1", json={}).status_code, 200)
         self.assertEqual(self.client.get(root+"playlist.m3u", params=token).text, m3u)
 
-    def add_catalog(self, ch):
+    def add_catalog(self, ch, epg_mapped=None):
+        mapped = int(bool(ch["feed"].get("epgMapped", False))) if epg_mapped is None else int(epg_mapped)
         with store.database() as db:
             db.execute("INSERT OR REPLACE INTO catalog "
-                       "(id,country,name,feed_countries,feed_international,body) VALUES (?,?,?,?,?,?)", (
+                       "(id,country,name,feed_countries,feed_international,epg_mapped,body) VALUES (?,?,?,?,?,?,?)", (
                 ch["id"], ch["countryCode"], ch["name"],
                 ",".join(ch["feed"].get("countryCodes", [])),
-                int(ch["feed"].get("isInternational", False)), __import__("json").dumps(ch)))
+                int(ch["feed"].get("isInternational", False)), mapped, __import__("json").dumps(ch)))
         return ch
+
+    def discovery_fixture(self, count=120, mapped=100):
+        feeds = []
+        for index in range(count):
+            feed = f"Discover{index:03}.us@SD"
+            channel = catalog_channel(feed, f"Discover {index:03}")
+            channel["feed"]["epgMapped"] = index < mapped
+            self.add_catalog(channel, epg_mapped=index < mapped)
+            feeds.append(feed)
+        return feeds
+
+    def test_discovery_scope_preview_and_automatic_batches(self):
+        self.discovery_fixture(count=120, mapped=100)
+        with store.database() as db:
+            store.put(db, "settings", {"refreshed": store.timestamp(), "schemaVersion": 4,
+                                       "countries": [], "categories": [], "languages": [],
+                                       "regions": []}, "catalog")
+        preview = self.client.post("/api/v1/discovery/preview", json={
+            "type": "find_working_channels",
+            "filters": {"countries": ["US"], "category": "All"},
+            "batchSize": 50,
+        }).json()
+        self.assertEqual(preview["total"], 120)
+        self.assertEqual(preview["withStreams"], 120)
+        self.assertEqual(preview["withEpgMappings"], 100)
+        self.assertEqual(preview["eligible"], 100)
+        self.assertEqual(preview["batches"], 2)
+
+        job = self.client.post("/api/v1/jobs", json={
+            "type": "find_working_channels",
+            "title": "Automatic discovery test",
+            "filters": {"countries": ["US"], "category": "All"},
+            "batchSize": 50,
+        }).json()
+        run_id = job["args"]["runId"]
+
+        def fake_check_streams(job, pairs, *, all_streams=False, select_working=False):
+            with store.database() as db:
+                for ch, _ in pairs:
+                    current = store.channel(db, ch["id"]) or ch
+                    if current["streams"]:
+                        current["streamStatus"] = "verified"
+                        current["lastValidatedAt"] = store.timestamp()
+                        for source in current["streams"]:
+                            if source["id"] == current["selectedStreamId"]:
+                                source["status"] = "verified"
+                                source["lastCheckedAt"] = store.timestamp()
+                        store.put(db, "channel", current)
+            return []
+
+        def fake_refresh_schedules(job, pairs, days, start, mode="automatic", provider_callback=None):
+            return []
+
+        def fake_selected(db, ch, item, mode, start, end):
+            fetched = (engine.now() - timedelta(hours=1)).isoformat()
+            return {"slot": "entry"}, "fake-provider", fetched
+
+        with patch("backend.jobs.check_streams", side_effect=fake_check_streams), \
+                patch("backend.jobs.refresh_schedules", side_effect=fake_refresh_schedules), \
+                patch("backend.jobs.schedules.selected", side_effect=fake_selected):
+            jobs.execute(job)
+
+        with store.database() as db:
+            run = store.get(db, "discovery", run_id)
+        self.assertEqual(run["state"], "done")
+        self.assertEqual(run["currentIndex"], 100)
+        self.assertEqual(len(run["results"]), 100)
+        summary = jobs.discovery_summary(run)
+        self.assertEqual(summary["eligible"], 100)
+        self.assertEqual(summary["processed"], 100)
+        self.assertEqual(summary["workingStreams"], 100)
+        self.assertEqual(summary["verifiedEpg"], 100)
+        self.assertEqual(summary["bothVerified"], 100)
+        self.assertEqual(summary["totalBatches"], 2)
+        self.assertEqual(summary["currentBatch"], 2)
+        self.assertEqual(summary["cachedReused"], 100)
+
+        results = self.client.post(f"/api/v1/discovery/{run_id}/results", json={
+            "filter": "working", "all": True}).json()
+        self.assertEqual(results["total"], 100)
+        self.assertEqual(len(results["results"]), 100)
+
+    def test_discovery_checkpoint_pause_resume_and_cancel(self):
+        feeds = self.discovery_fixture(count=120, mapped=100)
+        with store.database() as db:
+            store.put(db, "settings", {"refreshed": store.timestamp(), "schemaVersion": 4,
+                                       "countries": [], "categories": [], "languages": [],
+                                       "regions": []}, "catalog")
+        job = self.client.post("/api/v1/jobs", json={
+            "type": "find_working_channels",
+            "title": "Checkpoint discovery",
+            "filters": {"countries": ["US"], "category": "All"},
+            "batchSize": 50,
+        }).json()
+        run_id = job["args"]["runId"]
+        with store.database() as db:
+            run = store.get(db, "discovery", run_id)
+            run["currentIndex"] = 50
+            run["results"] = {feed: {"id": feed} for feed in feeds[:50]}
+            store.put(db, "discovery", run)
+            jobs.update(db, job, status="paused", detail="Paused for test")
+        jobs.pause_discovery(run_id)
+        jobs.resume_discovery(run_id)
+
+        def fake_check_streams(job, pairs, *, all_streams=False, select_working=False):
+            with store.database() as db:
+                for ch, _ in pairs:
+                    current = store.channel(db, ch["id"]) or ch
+                    if current["streams"]:
+                        current["streamStatus"] = "verified"
+                        current["lastValidatedAt"] = store.timestamp()
+                        for source in current["streams"]:
+                            if source["id"] == current["selectedStreamId"]:
+                                source["status"] = "verified"
+                                source["lastCheckedAt"] = store.timestamp()
+                        store.put(db, "channel", current)
+            return []
+
+        def fake_refresh_schedules(job, pairs, days, start, mode="automatic", provider_callback=None):
+            return []
+
+        def fake_selected(db, ch, item, mode, start, end):
+            fetched = (engine.now() - timedelta(hours=1)).isoformat()
+            return {"slot": "entry"}, "fake-provider", fetched
+
+        with patch("backend.jobs.check_streams", side_effect=fake_check_streams), \
+                patch("backend.jobs.refresh_schedules", side_effect=fake_refresh_schedules), \
+                patch("backend.jobs.schedules.selected", side_effect=fake_selected):
+            result = jobs.execute(job)
+        self.assertIn("complete", result.lower())
+        with store.database() as db:
+            run = store.get(db, "discovery", run_id)
+        self.assertEqual(run["currentIndex"], 100)
+        self.assertEqual(len(run["results"]), 100)
+        self.assertEqual(len(set(run["results"])), 100)
+
+        cancelled_job = self.client.post("/api/v1/jobs", json={
+            "type": "find_working_channels",
+            "title": "Cancelled discovery",
+            "filters": {"countries": ["US"], "category": "All"},
+            "batchSize": 50,
+        }).json()
+        cancelled_run = cancelled_job["args"]["runId"]
+        with store.database() as db:
+            run = store.get(db, "discovery", cancelled_run)
+            run["state"] = "cancelled"
+            store.put(db, "discovery", run)
+            jobs.update(db, cancelled_job, status="cancelled", completedAt=store.timestamp())
+        result = jobs.execute(cancelled_job)
+        self.assertEqual(result, "Discovery cancelled")
+        with store.database() as db:
+            run = store.get(db, "discovery", cancelled_run)
+        self.assertEqual(run["state"], "cancelled")
+        self.assertEqual(run["currentIndex"], 0)
 
     def test_catalog_now_next_and_future_only_schedules(self):
         now = engine.now()
@@ -266,6 +433,45 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(future["upcomingProgramme"]["title"], "Later show")
             self.assertGreater(future["scheduleDurationHours"], 0)
 
+    def test_epg_only_discovery_does_not_require_streams(self):
+        no_stream = catalog_channel("NoStream.us@SD", "No Stream")
+        no_stream["streams"] = []
+        no_stream["selectedStreamId"] = ""
+        self.add_catalog(no_stream)
+        with_stream = catalog_channel("WithStream.us@SD", "With Stream")
+        self.add_catalog(with_stream)
+        preview = self.client.post("/api/v1/discovery/preview", json={
+            "type": "channel_discovery",
+            "filters": {"countries": ["US"], "category": "All"},
+            "batchSize": 25,
+        }).json()
+        self.assertEqual(preview["total"], 2)
+        self.assertEqual(preview["withStreams"], 1)
+        self.assertEqual(preview["withEpgMappings"], 2)
+        self.assertEqual(preview["eligible"], 2)
+        self.assertEqual(preview["batches"], 1)
+
+    def test_international_feed_filtering_uses_relevant_regions(self):
+        regional = catalog_channel("RegionFeed.us@SD", "Region Feed", "US", "", True)
+        regional["feed"]["regionCodes"] = ["AMER"]
+        self.add_catalog(regional)
+        other = catalog_channel("OtherRegion.us@SD", "Other Region", "US", "", True)
+        other["feed"]["regionCodes"] = ["EU"]
+        self.add_catalog(other)
+        domestic = catalog_channel("Domestic.us@SD", "Domestic", "US", "US")
+        self.add_catalog(domestic)
+        with store.database() as db:
+            meta = store.get(db, "settings", "catalog") or {}
+            meta["regions"] = [{"code": "AMER", "name": "Americas", "countries": ["US", "MX"]},
+                               {"code": "EU", "name": "Europe", "countries": ["DE", "FR"]}]
+            store.put(db, "settings", meta, "catalog")
+        default = self.client.get("/api/v1/catalog", params={"countries": "US"}).json()
+        self.assertEqual({ch["id"] for ch in default["channels"]}, {"Domestic.us@SD"})
+        included = self.client.get("/api/v1/catalog", params={
+            "countries": "US", "include_international": "true"}).json()
+        self.assertEqual({ch["id"] for ch in included["channels"]},
+                         {"Domestic.us@SD", "RegionFeed.us@SD"})
+
     def test_feed_country_filtering_and_international_toggle(self):
         self.add_catalog(catalog_channel("24Kitchen.us@Netherlands", "24Kitchen", feed_country="NL"))
         self.add_catalog(catalog_channel("Fox.us@East", "Fox East", feed_country="US"))
@@ -278,11 +484,37 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(any("24Kitchen" in cid or "5Cops" in cid for cid in ids))
         widened = self.client.get("/api/v1/catalog", params={
             "countries": "US,MX", "include_international": "true"}).json()
-        self.assertEqual(widened["total"], 4)
-        self.assertIn("RegionOnly.us@SD", {ch["id"] for ch in widened["channels"]})
-        self.assertIn("24Kitchen.us@Netherlands", {ch["id"] for ch in widened["channels"]})
+        self.assertEqual(widened["total"], 2)
+        self.assertEqual({ch["id"] for ch in widened["channels"]},
+                         {"Fox.us@East", "Azteca7.mx@Coahuila"})
         self.assertEqual(self.client.get("/api/v1/catalog/ids", params={
             "countries": "US,MX"}).json()["ids"], ["Azteca7.mx@Coahuila", "Fox.us@East"])
+
+    def test_check_streams_respects_global_concurrency_limit(self):
+        for index in range(10):
+            feed = f"Concurrency{index}.us@SD"
+            self.add_catalog(catalog_channel(feed, f"Concurrency {index}"))
+        with store.database() as db:
+            store.put(db, "settings", {"concurrentValidationLimit": 2}, "user")
+            pairs = []
+            for index in range(10):
+                feed = f"Concurrency{index}.us@SD"
+                pairs.append((store.channel(db, feed), {}))
+        active = {"count": 0, "max": 0}
+
+        def fake_probe(source, timeout=8):
+            active["count"] += 1
+            active["max"] = max(active["max"], active["count"])
+            time.sleep(0.02)
+            active["count"] -= 1
+            return {"checkedAt": store.timestamp(), "status": "verified"}
+
+        job = {"id": "concurrency-test", "args": {}}
+        with patch("backend.jobs.progress", lambda *args, **kwargs: None), \
+                patch("backend.jobs.job_cancelled", lambda job_id: (lambda: False)), \
+                patch("backend.jobs.probe", side_effect=fake_probe):
+            jobs.check_streams(job, pairs)
+        self.assertLessEqual(active["max"], 2)
 
     def test_stream_validation_persists_and_filters(self):
         feed = "Probe.us@East"
@@ -386,7 +618,7 @@ class ApiTests(unittest.TestCase):
                 "SELECT body FROM documents WHERE kind='playlist' AND id='keep'").fetchone())
             self.assertIsNotNone(db.execute(
                 "SELECT guide FROM schedules WHERE id='keep-schedule'").fetchone())
-            store.put(db, "settings", {"refreshed": store.timestamp(), "schemaVersion": 3}, "catalog")
+            store.put(db, "settings", {"refreshed": store.timestamp(), "schemaVersion": 4}, "catalog")
             jobs.schedule(db)
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'"
@@ -406,6 +638,29 @@ class ApiTests(unittest.TestCase):
                 "SELECT body FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
         with self.assertRaises(jobs.Cancelled):
             jobs.refresh_schedules(stored, [], 3, engine.now())
+
+    def test_scheduled_refresh_runs_between_discovery_batches(self):
+        pl = self.client.post("/api/v1/import", json={"text":
+            '#EXTM3U\n#EXTINF:-1 tvg-id="sample",Example\nhttps://example.org/live\n'}).json()
+        config = dict(playlistId=pl["id"], name="Scheduled", slug="scheduled",
+                      autoStreamUpdates=False, autoEpgUpdates=True,
+                      refreshIntervalHours=12, epgDurationDays=3, accessTokenEnabled=False)
+        dep = self.client.put("/api/v1/deployments/scheduled", json=config).json()
+        with store.database() as db:
+            for row in db.execute("SELECT body FROM jobs WHERE json_extract(body,'$.type')='deployment_refresh'").fetchall():
+                job = json.loads(row[0])
+                jobs.update(db, job, status="completed", completedAt=store.timestamp())
+            current = store.get(db, "deployment", dep["id"])
+            current["nextScheduledRefreshAt"] = (engine.now() - timedelta(minutes=1)).isoformat()
+            store.put(db, "deployment", current)
+        with patch("backend.jobs.execute", return_value="Refreshed between batches"):
+            self.assertTrue(jobs.process_due_scheduled())
+        with store.database() as db:
+            row = db.execute("SELECT body FROM jobs WHERE json_extract(body,'$.type')='deployment_refresh' "
+                             "ORDER BY created DESC LIMIT 1").fetchone()
+            job = json.loads(row[0])
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["summary"], "Refreshed between batches")
 
     def test_existing_catalog_migrates_without_data_loss(self):
         self.add_catalog(catalog_channel("Keep.us@East", "Keep Me"))

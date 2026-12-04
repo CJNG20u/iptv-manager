@@ -19,7 +19,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from . import discovery, engine, schedules
-from .jobs import SEARCH_JOB_TYPES, enqueue, record_probe, selected_stream, update
+from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, discovery_signature,
+                   discovery_summary, enqueue, pause_discovery, record_probe,
+                   resume_discovery, selected_stream, update)
 from .network import download
 from .playlist import ASSETS, import_m3u, render
 from .probe import probe
@@ -95,6 +97,15 @@ def healthz():
     return {"status": "ok"}
 
 
+def latest_discovery(db):
+    rows = db.execute("SELECT body FROM documents WHERE kind='discovery'").fetchall()
+    runs = [json.loads(row[0]) for row in rows]
+    if not runs:
+        return None
+    latest = max(runs, key=lambda run: run.get("updatedAt") or run.get("startedAt") or "")
+    return discovery_summary(latest)
+
+
 @app.get(API + "/state")
 def state():
     start = engine.now()
@@ -128,7 +139,8 @@ def state():
                     settings={**(get(db, "settings", "user") or {}),
                               "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
                               "authUsername": os.getenv("ADMIN_USERNAME", "admin")}, jobs=jobs, logs=logs,
-                    programmesByChannel=programme_map, catalog=get(db, "settings", "catalog"))
+                    programmesByChannel=programme_map, catalog=get(db, "settings", "catalog"),
+                    discovery=latest_discovery(db))
 
 
 def catalog_query(db, countries="", q="", category="All", language="All", scope="All",
@@ -158,6 +170,58 @@ def discover_ids(countries: str = "", q: str = "", category: str = "All", langua
                                         scope=scope, stream_status=stream_status, epg_status=epg_status,
                                         resolution=resolution, include_international=include_international))
     return {"ids": result, "total": len(result)}
+
+
+@app.post(API + "/discovery/preview")
+def preview_discovery(value: dict):
+    kind = value.get("type")
+    if kind not in {"find_working_channels", "channel_discovery"}:
+        raise HTTPException(422, "Unsupported discovery type")
+    batch_size = value.get("batchSize", 50)
+    if batch_size not in {25, 50, 100}:
+        raise HTTPException(422, "Batch size must be 25, 50 or 100")
+    selected_ids = value.get("ids") or []
+    if not isinstance(selected_ids, list) or any(not isinstance(cid, str) for cid in selected_ids):
+        raise HTTPException(422, "Selected feeds must be a list of IDs")
+    with database() as db:
+        result = discovery.scope(db, value.get("filters") or {}, kind, selected_ids,
+                                 batch_size, bool(value.get("exhaustive", False)))
+    return {**{key: item for key, item in result.items() if key != "eligibleIds"},
+            "eligibleIdsCount": len(result["eligibleIds"])}
+
+
+@app.post(API + "/discovery/{run_id}/results")
+def discovery_results(run_id: str, value: dict = Body(default={})):
+    filter = value.get("filter", "all")
+    page = int(value.get("page", 0))
+    page_size = int(value.get("pageSize", 50))
+    select_all = bool(value.get("all", False))
+    if filter not in {"all", "working", "verified_epg", "verified_stream", "failed", "missing", "untested"}:
+        raise HTTPException(422, "Unsupported discovery result filter")
+    page_size = 50 if select_all else max(1, min(page_size, 200))
+    with database() as db:
+        run = get(db, "discovery", run_id)
+        if not run:
+            missing("Discovery run not found")
+        results = list(run.get("results", {}).values())
+        if filter == "working":
+            results = [item for item in results if item.get("bothVerified")]
+        elif filter == "verified_epg":
+            results = [item for item in results if item.get("epgVerified")]
+        elif filter == "verified_stream":
+            results = [item for item in results if item.get("streamVerified")]
+        elif filter == "failed":
+            results = [item for item in results if item.get("streamStatus") in discovery.FAILED_STREAMS]
+        elif filter == "missing":
+            results = [item for item in results if not item.get("epgVerified")]
+        elif filter == "untested":
+            results = [item for item in results if item.get("streamStatus") == "not_tested"]
+        if select_all:
+            return {"runId": run_id, "filter": filter, "total": len(results),
+                    "results": results}
+        start = max(0, page) * page_size
+        return {"runId": run_id, "filter": filter, "total": len(results),
+                "results": results[start:start + page_size], "page": page, "pageSize": page_size}
 
 
 @app.get(API + "/backup")
@@ -408,6 +472,31 @@ def create_job(value: dict):
         filters = value.get("filters")
         if filters is not None and not isinstance(filters, dict):
             raise HTTPException(422, "Invalid discovery filters")
+        if kind in {"find_working_channels", "channel_discovery"}:
+            batch_size = value.get("batchSize", 50)
+            if batch_size not in {25, 50, 100}:
+                raise HTTPException(422, "Batch size must be 25, 50 or 100")
+            exhaustive = bool(value.get("exhaustive", False))
+            signature = discovery_signature(kind, filters or {}, ids, batch_size, exhaustive)
+            for row in db.execute("SELECT body FROM jobs WHERE status IN ('queued','running')"):
+                existing = json.loads(row[0])
+                if (existing.get("type") == kind and
+                        (existing.get("args") or {}).get("signature") == signature):
+                    return {**existing, "deduplicated": True}
+            try:
+                scope = discovery.scope(db, filters or {}, kind, ids, batch_size, exhaustive)
+            except ValueError:
+                raise HTTPException(422, "Select at least one country, category, language, resolution, region or search filter")
+            run = create_discovery_run(db, kind, value.get("title", "Discovery"), scope)
+            job = enqueue(db, kind, value.get("title", "Discovery"),
+                          {"runId": run["id"], "signature": signature,
+                           "filters": scope["filters"], "ids": ids,
+                           "batchSize": batch_size, "exhaustive": exhaustive})
+            run["jobId"] = job["id"]
+            put(db, "discovery", run)
+            update(db, job, totalItems=scope["eligible"], processedItems=0,
+                   detail=f"Batch 1/{scope['batches'] or 1}")
+            return job
         if kind == "channel_discovery" and not ids and not filters:
             result = catalog_query(db, countries=",".join(value.get("countries", [])),
                                    category=value.get("category", "All"), epg_status="potential")
@@ -431,6 +520,24 @@ def create_job(value: dict):
                         sort_keys=True, separators=(",", ":")) == key):
                     return {**existing, "deduplicated": True}
         return enqueue(db, kind, value.get("title", "Refresh"), args)
+
+
+@app.post(API + "/discovery/{run_id}/pause")
+def pause_discovery_run(run_id: str):
+    try:
+        run = pause_discovery(run_id)
+    except ValueError:
+        missing("Discovery run not found")
+    return discovery_summary(run)
+
+
+@app.post(API + "/discovery/{run_id}/resume")
+def resume_discovery_run(run_id: str):
+    try:
+        run = resume_discovery(run_id)
+    except ValueError:
+        missing("Discovery run not found")
+    return discovery_summary(run)
 
 
 @app.post(API + "/jobs/cancel-all")

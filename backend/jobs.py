@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +15,14 @@ from .store import channel, collect, database, get, initialize, put, timestamp
 
 LOG = logging.getLogger(__name__)
 
+
+class Paused(Exception):
+    pass
+
+
 SEARCH_JOB_TYPES = {"channel_discovery", "epg_retrieval", "smart_epg_matching",
                     "stream_validation", "find_working_channels", "catalog_refresh"}
+FAILED_STREAM_STATUSES = discovery.FAILED_STREAMS
 
 
 def job_cancelled(job_id):
@@ -46,11 +53,16 @@ def progress(job, detail, count, total):
         status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
         if not status or status[0] == "cancelled":
             raise Cancelled
+        run_id = (job.get("args") or {}).get("runId")
+        if run_id:
+            run = get(db, "discovery", run_id)
+            if run and run.get("state") == "paused":
+                raise Paused
         update(db, job, detail=detail, processedItems=count, totalItems=total,
                progress=round(100 * count / max(total, 1)))
 
 
-def refresh_schedules(job, pairs, days, start, mode="automatic"):
+def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callback=None):
     pending = defaultdict(list)
     end = schedules.window(start, days)
     errors = set()
@@ -90,6 +102,8 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
     combined = defaultdict(dict)
     for i, ((_, site), rows) in enumerate(sorted(pending.items())):
         cancellation.check(cancelled)
+        if provider_callback is not None:
+            provider_callback(site)
         progress(job, f"Checking {site}", i, len(pending))
         batch = {}
         with database() as db:
@@ -170,7 +184,7 @@ def check_streams(job, pairs, *, all_streams=False, select_working=False):
             for source in sources:
                 targets[cid, source["id"]] = source
     timeout = max(2, min(int(prefs.get("streamValidationTimeoutSec", 8)), 30))
-    concurrency = max(1, min(int(prefs.get("concurrentValidationLimit", 1)), 4))
+    concurrency = max(1, min(int(prefs.get("concurrentValidationLimit", 2)), 4))
     entries = list(targets.items())
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         for step in range(0, len(entries), concurrency):
@@ -214,6 +228,346 @@ def record_probe(cid, sid, result):
         if ch["selectedStreamId"] == sid:
             ch.update(streamStatus=result["status"], lastValidatedAt=result["checkedAt"])
         put(db, "channel", ch)
+
+
+def discovery_signature(kind, filters, selected_ids, batch_size, exhaustive):
+    return json.dumps({
+        "kind": kind,
+        "filters": discovery.discovery_filters(filters),
+        "selectedIds": sorted(selected_ids or []),
+        "batchSize": batch_size,
+        "exhaustive": bool(exhaustive),
+    }, sort_keys=True, separators=(",", ":"))
+
+
+def create_discovery_run(db, kind, title, scope):
+    run_id = uuid4().hex
+    run = {
+        "id": run_id,
+        "kind": kind,
+        "title": title,
+        "state": "active",
+        "scope": {key: value for key, value in scope.items() if key != "eligibleIds"},
+        "eligibleIds": scope["eligibleIds"],
+        "batchSize": scope["batchSize"],
+        "currentIndex": 0,
+        "results": {},
+        "provider": "",
+        "batchDurations": [],
+        "startedAt": timestamp(),
+        "updatedAt": timestamp(),
+        "createdAt": timestamp(),
+    }
+    put(db, "discovery", run)
+    return run
+
+
+def discovery_summary(run):
+    results = run.get("results", {})
+    eligible = len(run.get("eligibleIds", []))
+    processed = len(results)
+    working = sum(1 for result in results.values() if result.get("streamVerified"))
+    verified_epg = sum(1 for result in results.values() if result.get("epgVerified"))
+    both = sum(1 for result in results.values() if result.get("bothVerified"))
+    failed = sum(1 for result in results.values() if result.get("streamStatus") in FAILED_STREAM_STATUSES)
+    missing = sum(1 for result in results.values() if not result.get("epgVerified"))
+    cached = sum(1 for result in results.values() if result.get("cached"))
+    batch_size = run.get("batchSize", 50)
+    current_batch = min(run.get("currentIndex", 0) // batch_size + 1,
+                        max(1, math.ceil(eligible / batch_size)))
+    total_batches = math.ceil(eligible / batch_size) if eligible else 0
+    durations = run.get("batchDurations", [])
+    average_batch = sum(durations) / len(durations) if durations else 0
+    average_feed = average_batch / batch_size if batch_size else 0
+    remaining_feeds = max(0, eligible - processed)
+    estimated_ms = int(average_feed * remaining_feeds) if average_feed and processed else None
+    return {
+        "runId": run["id"],
+        "jobId": run.get("jobId"),
+        "kind": run.get("kind"),
+        "title": run.get("title"),
+        "state": run.get("state"),
+        "scope": run.get("scope", {}),
+        "batchSize": batch_size,
+        "currentBatch": current_batch,
+        "totalBatches": total_batches,
+        "eligible": eligible,
+        "processed": processed,
+        "workingStreams": working,
+        "verifiedEpg": verified_epg,
+        "bothVerified": both,
+        "failedStreams": failed,
+        "missingEpg": missing,
+        "cachedReused": cached,
+        "remaining": remaining_feeds,
+        "progress": round(100 * processed / eligible) if eligible else (100 if run.get("state") == "done" else 0),
+        "provider": run.get("provider", ""),
+        "elapsedMs": int((datetime.now(timezone.utc) -
+                          datetime.fromisoformat(run.get("startedAt", timestamp()))).total_seconds() * 1000),
+        "estimatedRemainingMs": estimated_ms,
+        "updatedAt": run.get("updatedAt"),
+    }
+
+
+def _stream_cached(ch, started):
+    if ch.get("streamStatus") != "verified":
+        return False
+    checked = ch.get("lastValidatedAt")
+    if not checked:
+        return False
+    try:
+        checked_at = datetime.fromisoformat(checked)
+    except ValueError:
+        return False
+    return checked_at <= started and started - checked_at <= timedelta(days=7)
+
+
+def _epg_cached(db, ch, started):
+    schedule, _, fetched = schedules.selected(db, ch, {}, "automatic", started,
+                                              schedules.window(started, 3))
+    if not schedule or not fetched:
+        return False
+    try:
+        fetched_at = datetime.fromisoformat(fetched)
+    except ValueError:
+        return False
+    return fetched_at <= started and started - fetched_at <= timedelta(hours=2)
+
+
+def _result_entry(ch, stream_verified, epg_verified, provider, cached):
+    return {
+        "id": ch["id"],
+        "name": ch.get("name", ""),
+        "countryCode": ch.get("countryCode", ""),
+        "countryFlag": ch.get("countryFlag", ""),
+        "category": ch.get("category", ""),
+        "streamStatus": ch.get("streamStatus", "not_tested"),
+        "streamVerified": bool(stream_verified),
+        "epgStatus": "verified" if epg_verified else "missing",
+        "epgVerified": bool(epg_verified),
+        "bothVerified": bool(stream_verified and epg_verified),
+        "cached": bool(cached),
+        "provider": provider or "",
+        "checkedAt": timestamp(),
+    }
+
+
+def _process_discovery_batch(job, run, batch_ids, started):
+    kind = run["kind"]
+    pairs = []
+    missing_results = {}
+    with database() as db:
+        for feed in batch_ids:
+            ch = channel(db, feed)
+            if ch:
+                pairs.append((ch, {}))
+            else:
+                missing_results[feed] = {
+                    "id": feed,
+                    "name": feed,
+                    "countryCode": "",
+                    "countryFlag": "",
+                    "category": "",
+                    "streamStatus": "not_tested",
+                    "streamVerified": False,
+                    "epgStatus": "missing",
+                    "epgVerified": False,
+                    "bothVerified": False,
+                    "cached": False,
+                    "provider": "",
+                    "checkedAt": timestamp(),
+                }
+    if not pairs:
+        return missing_results, ""
+
+    provider_state = {"name": ""}
+
+    def provider_callback(site):
+        provider_state["name"] = site
+
+    if kind == "find_working_channels":
+        cached_streams = set()
+        probe_pairs = []
+        for ch, _ in pairs:
+            if _stream_cached(ch, started):
+                cached_streams.add(ch["id"])
+            else:
+                probe_pairs.append((ch, {}))
+        check_streams(job, probe_pairs, all_streams=True, select_working=True)
+        with database() as db:
+            playable = []
+            for ch, _ in pairs:
+                current = channel(db, ch["id"]) or ch
+                source = next((s for s in current["streams"]
+                               if s["id"] == current["selectedStreamId"]), None)
+                if (ch["id"] in cached_streams and current.get("streamStatus") == "verified") or (
+                        source and source["status"] == "verified"):
+                    playable.append((current, {}))
+        refresh_schedules(job, playable, 3, started, provider_callback=provider_callback)
+    else:
+        refresh_schedules(job, pairs, 3, started, provider_callback=provider_callback)
+
+    results = {}
+    with database() as db:
+        for ch, _ in pairs:
+            current = channel(db, ch["id"]) or ch
+            source = next((s for s in current["streams"]
+                           if s["id"] == current["selectedStreamId"]), None)
+            stream_verified = bool(source and source["status"] == "verified")
+            schedule, provider, fetched = schedules.selected(
+                db, current, {}, "automatic", started, schedules.window(started, 3))
+            epg_verified = bool(schedule)
+            cached = ch["id"] in cached_streams if kind == "find_working_channels" else False
+            if kind != "find_working_channels" or not cached:
+                cached = _epg_cached(db, current, started)
+            results[ch["id"]] = _result_entry(current, stream_verified, epg_verified,
+                                              provider, cached)
+    results.update(missing_results)
+    return results, provider_state["name"]
+
+
+def run_discovery(job):
+    run_id = job["args"]["runId"]
+    started = engine.now()
+    while True:
+        with database() as db:
+            run = get(db, "discovery", run_id)
+            if not run:
+                raise ValueError("Discovery run not found")
+            if run.get("state") == "done":
+                return "Discovery already complete"
+            if run.get("state") == "cancelled":
+                update(db, job, status="cancelled", detail="Cancelled by user",
+                       completedAt=timestamp())
+                return "Discovery cancelled"
+            if run.get("state") == "paused":
+                update(db, job, status="paused", detail="Paused by user",
+                       completedAt=timestamp())
+                return "Discovery paused"
+            status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if not status or status[0] == "cancelled":
+                run["state"] = "cancelled"
+                put(db, "discovery", run)
+                update(db, job, status="cancelled", detail="Cancelled by user",
+                       completedAt=timestamp())
+                return "Discovery cancelled"
+            batch_ids = run["eligibleIds"][run["currentIndex"]:run["currentIndex"] + run["batchSize"]]
+            if not batch_ids:
+                run["state"] = "done"
+                run["updatedAt"] = timestamp()
+                put(db, "discovery", run)
+                update(db, job, status="completed", progress=100,
+                       processedItems=len(run["results"]), totalItems=len(run["eligibleIds"]),
+                       detail="Discovery complete", completedAt=timestamp(),
+                       summary=discovery_summary(run))
+                return "Discovery complete"
+        batch_start = time.monotonic()
+        try:
+            results, provider = _process_discovery_batch(job, run, batch_ids, started)
+        except Paused:
+            with database() as db:
+                current = get(db, "discovery", run_id) or run
+                current["state"] = "paused"
+                current["updatedAt"] = timestamp()
+                put(db, "discovery", current)
+                update(db, job, status="paused", detail="Paused by user",
+                       completedAt=timestamp())
+            return "Discovery paused"
+        duration = int((time.monotonic() - batch_start) * 1000)
+        with database() as db:
+            current = get(db, "discovery", run_id) or run
+            current["results"].update(results)
+            current["currentIndex"] += len(batch_ids)
+            current["provider"] = provider or current.get("provider", "")
+            current["batchDurations"] = [*current.get("batchDurations", [])[-9:], duration]
+            current["updatedAt"] = timestamp()
+            put(db, "discovery", current)
+            processed = len(current["results"])
+            eligible = len(current["eligibleIds"])
+            update(db, job, processedItems=processed, totalItems=eligible,
+                   progress=round(100 * processed / max(eligible, 1)),
+                   detail=f"Batch {min(current['currentIndex'] // current['batchSize'] + 1, max(1, math.ceil(eligible / current['batchSize'])))}/{max(1, math.ceil(eligible / current['batchSize']))}")
+        process_due_scheduled(db=None)
+
+
+def process_due_scheduled(db=None):
+    """Run one due scheduled deployment refresh between discovery batches."""
+    context = database() if db is None else _nullcontext(db)
+    with context as connection:
+        schedule(connection)
+        row = connection.execute(
+            "SELECT body FROM jobs WHERE status='queued' AND "
+            "json_extract(body,'$.type')='deployment_refresh' AND "
+            "json_extract(body,'$.args.scheduled')=1 ORDER BY created LIMIT 1"
+        ).fetchone()
+        if not row:
+            return False
+        job = json.loads(row[0])
+        update(connection, job, status="running")
+    try:
+        result = execute(job)
+    except Cancelled:
+        with database() as connection:
+            update(connection, job, status="cancelled", completedAt=timestamp())
+        return True
+    except Exception as exc:
+        LOG.warning("Scheduled refresh %s failed (%s)", job["id"], type(exc).__name__)
+        with database() as connection:
+            update(connection, job, status="failed", summary=type(exc).__name__,
+                   completedAt=timestamp())
+        return True
+    with database() as connection:
+        update(connection, job, status="completed", progress=100, summary=result,
+               completedAt=timestamp())
+    return True
+
+
+class _NullContext:
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        return self.value
+
+    def __exit__(self, *args):
+        return False
+
+
+def _nullcontext(value):
+    return _NullContext(value)
+
+
+def pause_discovery(run_id):
+    with database() as db:
+        run = get(db, "discovery", run_id)
+        if not run:
+            raise ValueError("Discovery run not found")
+        run["state"] = "paused"
+        run["updatedAt"] = timestamp()
+        put(db, "discovery", run)
+        row = db.execute("SELECT body FROM jobs WHERE id=?", (run.get("jobId"),)).fetchone()
+        if row:
+            job = json.loads(row[0])
+            update(db, job, status="paused", detail="Paused by user", completedAt=timestamp())
+    return run
+
+
+def resume_discovery(run_id):
+    with database() as db:
+        run = get(db, "discovery", run_id)
+        if not run:
+            raise ValueError("Discovery run not found")
+        if run.get("state") == "done":
+            return run
+        run["state"] = "active"
+        run["updatedAt"] = timestamp()
+        put(db, "discovery", run)
+        row = db.execute("SELECT body FROM jobs WHERE id=?", (run.get("jobId"),)).fetchone()
+        if row:
+            job = json.loads(row[0])
+            update(db, job, status="queued", detail="Resumed from checkpoint",
+                   completedAt=None)
+    return run
 
 
 def selected_stream(ch, item):
@@ -304,6 +658,8 @@ def execute(job):
     cancelled = job_cancelled(job["id"])
     if kind == "catalog_refresh":
         return f"Indexed {catalog.refresh(cancelled=cancelled)} feeds"
+    if args.get("runId") and kind in {"find_working_channels", "channel_discovery"}:
+        return run_discovery(job)
     if kind in {"stream_validation", "find_working_channels"}:
         with database() as db:
             ids = resolve_ids(db, args)
@@ -367,7 +723,7 @@ def schedule(db):
         "SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'").fetchone()[0]
     before = engine.now() - timedelta(hours=12 if meta else 0.25)
     if (not last_catalog or last_catalog < before.isoformat()
-            or (meta or {}).get("schemaVersion", 0) < 3) and not any(
+            or (meta or {}).get("schemaVersion", 0) < 4) and not any(
                 job["type"] == "catalog_refresh" for job in pending):
         enqueue(db, "catalog_refresh", "Refresh IPTV-org catalogs", {})
     for dep in collect(db, "deployment"):
@@ -382,7 +738,13 @@ def worker():
     initialize()
     with database() as db:
         for row in db.execute("SELECT body FROM jobs WHERE status='running'").fetchall():
-            update(db, json.loads(row[0]), status="queued", detail="Recovered after restart")
+            job = json.loads(row[0])
+            run_id = (job.get("args") or {}).get("runId")
+            run = get(db, "discovery", run_id) if run_id else None
+            if run and run.get("state") == "paused":
+                update(db, job, status="paused", detail="Recovered paused", completedAt=timestamp())
+            else:
+                update(db, job, status="queued", detail="Recovered after restart")
     while True:
         with database() as db:
             schedule(db)
@@ -396,11 +758,15 @@ def worker():
         try:
             result = execute(job)
             with database() as db:
-                if db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] != "cancelled":
+                status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+                if status not in {"cancelled", "paused"}:
                     update(db, job, status="completed", progress=100, summary=result, completedAt=timestamp())
         except Cancelled:
             with database() as db:
                 update(db, job, status="cancelled", completedAt=timestamp())
+        except Paused:
+            with database() as db:
+                update(db, job, status="paused", detail="Paused by user", completedAt=timestamp())
         except Exception as exc:
             LOG.warning("Job %s failed (%s)", job["id"], type(exc).__name__)
             with database() as db:

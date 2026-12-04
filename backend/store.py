@@ -34,6 +34,7 @@ def initialize():
         CREATE TABLE IF NOT EXISTS catalog (
             id TEXT PRIMARY KEY, country TEXT NOT NULL, name TEXT NOT NULL,
             feed_countries TEXT NOT NULL DEFAULT '', feed_international INTEGER NOT NULL DEFAULT 0,
+            epg_mapped INTEGER NOT NULL DEFAULT 0,
             body TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS catalog_country_name ON catalog(country, name, id);
@@ -58,7 +59,10 @@ def initialize():
             db.execute("ALTER TABLE catalog ADD COLUMN feed_countries TEXT NOT NULL DEFAULT ''")
         if "feed_international" not in columns:
             db.execute("ALTER TABLE catalog ADD COLUMN feed_international INTEGER NOT NULL DEFAULT 0")
+        if "epg_mapped" not in columns:
+            db.execute("ALTER TABLE catalog ADD COLUMN epg_mapped INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE INDEX IF NOT EXISTS catalog_feed_countries ON catalog(feed_countries)")
+        db.execute("CREATE INDEX IF NOT EXISTS catalog_epg_mapped ON catalog(epg_mapped, feed_international, feed_countries)")
 
 
 def put(db, kind, value, key=None):
