@@ -1,0 +1,35 @@
+services:
+  app:
+    image: free-iptv-epg-manager:0.1.0
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      PRIVATE_SOURCE_HOSTS: ${PRIVATE_SOURCE_HOSTS:-}
+    volumes:
+      - iptv-data:/data
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/healthz', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  worker:
+    image: free-iptv-epg-manager:0.1.0
+    depends_on:
+      app:
+        condition: service_healthy
+    command: ["python", "-m", "backend.jobs"]
+    environment:
+      PRIVATE_SOURCE_HOSTS: ${PRIVATE_SOURCE_HOSTS:-}
+    volumes:
+      - iptv-data:/data
+      - grabber-cache:/opt/epg/temp/data
+    init: true
+    restart: unless-stopped
+volumes:
+  iptv-data:
+  grabber-cache:

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -35,12 +35,9 @@ import {
 } from '../components/ChannelVisuals';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useApp } from '../context/AppContext';
-import { apiClient } from '../services/apiClient';
+import { apiClient, request } from '../services/apiClient';
 import {
   computePlaylistStats,
-  generateM3uContent,
-  generateXmltvContent,
-  parseM3uText,
   slugify,
   triggerFileDownload,
 } from '../services/playlistSerializer';
@@ -60,6 +57,7 @@ export const Playlists: React.FC = () => {
     selectedPlaylistId,
     setSelectedPlaylistId,
     createPlaylist,
+    importPlaylist,
     updatePlaylist,
     duplicatePlaylist,
     deletePlaylist,
@@ -89,6 +87,9 @@ export const Playlists: React.FC = () => {
 
   // Import M3U state
   const [m3uRaw, setM3uRaw] = useState('');
+  const [customName, setCustomName] = useState('');
+  const [customStreamUrl, setCustomStreamUrl] = useState('');
+  const [addingCustom, setAddingCustom] = useState(false);
   const [importName, setImportName] = useState('Imported M3U Playlist');
 
   // Editor state
@@ -122,6 +123,7 @@ export const Playlists: React.FC = () => {
     mode: 'stream' | 'epg';
     channelId: string;
     loading: boolean;
+    itemId?: string;
   } | null>(null);
 
   // Smart EPG bulk audit state inside playlist editor
@@ -146,36 +148,21 @@ export const Playlists: React.FC = () => {
     setSelectedPlaylistId(pl.id);
   };
 
+  const importInput = async (input: { starter?: boolean; url?: string; text?: string }) => {
+    try {
+      const pl = await importPlaylist({ name: importName, ...input });
+      setImportOpen(false);
+      setM3uRaw('');
+      setSelectedPlaylistId(pl.id);
+    } catch (error) {
+      pushToast('Import failed', 'error', String(error));
+    }
+  };
+
   const handleImportM3u = (e: React.FormEvent) => {
     e.preventDefault();
-    const entries = parseM3uText(m3uRaw, channels);
-    const matchedIds = entries.map((en) => en.matchedChannelId).filter(Boolean) as string[];
-    const uniqueMatched = Array.from(new Set(matchedIds));
-
-    if (entries.length === 0) {
-      pushToast('No #EXTINF entries found in M3U input', 'error');
-      return;
-    }
-
-    const items: PlaylistItem[] = uniqueMatched.map((cid, idx) => {
-      const entry = entries.find((e) => e.matchedChannelId === cid);
-      return {
-        itemId: `itm-imp-${Date.now()}-${idx}`,
-        channelId: cid,
-        order: idx,
-        customGroup: entry?.group,
-      };
-    });
-
-    const pl = createPlaylist({
-      name: importName.trim() || 'Imported M3U Playlist',
-      description: `Imported ${entries.length} M3U entries (${uniqueMatched.length} matched to public catalog with EPG metadata).`,
-      items,
-    });
-
-    setImportOpen(false);
-    setM3uRaw('');
-    setSelectedPlaylistId(pl.id);
+    const input = m3uRaw.trim();
+    void importInput(/^https?:\/\//i.test(input) ? { url: input } : { text: m3uRaw });
   };
 
   const handleFileUploadM3u = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -189,17 +176,29 @@ export const Playlists: React.FC = () => {
     reader.readAsText(file);
   };
 
-  const handleExportM3u = (pl: Playlist) => {
-    const content = generateM3uContent(pl, channelMap);
-    triggerFileDownload(`${pl.slug}.m3u`, content, 'audio/x-mpegurl');
-    pushToast(`Exported ${pl.slug}.m3u`, 'success');
-  };
+  const [preview, setPreview] = useState({ m3u: '', xmltv: '' });
+  useEffect(() => {
+    if (!previewModalOpen || !activePlaylist) return;
+    let active = true;
+    setPreview({ m3u: 'Loading…', xmltv: 'Loading…' });
+    request<{ m3u: string; xmltv: string }>(`/playlists/${activePlaylist.id}/preview`)
+      .then(result => { if (active) setPreview(result); })
+      .catch(error => { if (active) setPreview({ m3u: error.message, xmltv: error.message }); });
+    return () => { active = false; };
+  }, [previewModalOpen, activePlaylist?.id, activePlaylist?.updatedAt]);
 
-  const handleExportXmltv = (pl: Playlist) => {
-    const content = generateXmltvContent(pl, channelMap, programmesByChannel);
-    triggerFileDownload(`${pl.slug}-guide.xml`, content, 'application/xml');
-    pushToast(`Exported ${pl.slug}-guide.xml`, 'success');
+  const exportPlaylist = async (pl: Playlist, type: 'm3u' | 'xmltv') => {
+    try {
+      const files = await request<{ m3u: string; xmltv: string }>(`/playlists/${pl.id}/preview`);
+      const isM3u = type === 'm3u';
+      triggerFileDownload(isM3u ? `${pl.slug}.m3u` : `${pl.slug}-guide.xml`,
+        files[type], isM3u ? 'audio/x-mpegurl' : 'application/xml');
+    } catch (error) {
+      pushToast('Export failed', 'error', String(error));
+    }
   };
+  const handleExportM3u = (pl: Playlist) => exportPlaylist(pl, 'm3u');
+  const handleExportXmltv = (pl: Playlist) => exportPlaylist(pl, 'xmltv');
 
   // --- Playlist Editor Operations ---
   const sortedItems = useMemo(() => {
@@ -323,18 +322,21 @@ export const Playlists: React.FC = () => {
     pushToast('Channel customization saved', 'success');
   };
 
-  const handleOpenFixModal = async (mode: 'stream' | 'epg', channelId: string) => {
+  const handleOpenFixModal = async (mode: 'stream' | 'epg', channelId: string, itemId?: string) => {
     const ch = channelMap[channelId];
     if (!ch) return;
-    setFixModal({ mode, channelId, loading: true });
-    if (mode === 'stream') {
-      const alts = await apiClient.findReplacementStreams(ch);
-      addChannelStreamSources(channelId, alts, false);
-    } else {
-      const alts = await apiClient.findAlternativeEpgProviders(ch);
-      if (alts.length > 0) addChannelEpgProviders(channelId, alts, false);
+    setFixModal({ mode, channelId, itemId, loading: true });
+    try {
+      if (mode === 'stream') addChannelStreamSources(channelId, await apiClient.findReplacementStreams(ch), false);
+      else {
+        const providers = await apiClient.findAlternativeEpgProviders(ch);
+        if (providers.length) addChannelEpgProviders(channelId, providers, false);
+      }
+    } catch (error) {
+      pushToast('Replacement lookup failed', 'error', String(error));
+    } finally {
+      setFixModal({ mode, channelId, itemId, loading: false });
     }
-    setFixModal({ mode, channelId, loading: false });
   };
 
   const handleSetPlaylistMatchingMode = (mode?: EpgMatchingMode) => {
@@ -416,10 +418,8 @@ export const Playlists: React.FC = () => {
       );
     });
 
-    const m3uOutput = previewModalOpen ? generateM3uContent(activePlaylist, channelMap) : '';
-    const xmltvOutput = previewModalOpen
-      ? generateXmltvContent(activePlaylist, channelMap, programmesByChannel)
-      : '';
+    const m3uOutput = preview.m3u;
+    const xmltvOutput = preview.xmltv;
 
     return (
       <div className="space-y-6">
@@ -824,6 +824,13 @@ export const Playlists: React.FC = () => {
                               }
                               className="w-4 h-4 rounded accent-emerald-600"
                             />
+                            <input type="checkbox" title="Enable channel" aria-label="Enable channel"
+                              checked={item.enabled !== false}
+                              onChange={event => {
+                                const enabled = event.target.checked;
+                                updatePlaylist(activePlaylist.id, pl => ({ ...pl,
+                                  items: pl.items.map(i => i.itemId === item.itemId ? { ...i, enabled } : i) }));
+                              }} />
                             <GripVertical className="w-4 h-4 text-neutral-400 cursor-grab shrink-0" />
                             <span className="font-mono tabular-nums text-xs text-neutral-400 w-5">
                               {idx + 1}
@@ -888,6 +895,7 @@ export const Playlists: React.FC = () => {
                             <div className="flex items-center gap-3">
                               <ChannelLogo
                                 logoText={item.customLogoText || ch.logoText}
+                                url={item.customLogoUrl || ch.logoUrl}
                                 accent={item.customLogoAccent || ch.logoAccent}
                                 bg={ch.logoBg}
                                 size="sm"
@@ -1010,7 +1018,7 @@ export const Playlists: React.FC = () => {
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => handleOpenFixModal('stream', ch.id)}
+                              onClick={() => handleOpenFixModal('stream', ch.id, item.itemId)}
                               className="px-2 py-1 text-xs font-medium rounded text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#232830] whitespace-nowrap"
                               title="Find replacement streams"
                             >
@@ -1168,7 +1176,30 @@ export const Playlists: React.FC = () => {
               </div>
               <div className="relative mt-3">
                 <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
+                <form className="flex flex-wrap items-end gap-2 pb-3" onSubmit={async event => {
+                event.preventDefault();
+                setAddingCustom(true);
+                try {
+                  await request(`/playlists/${activePlaylist.id}/custom-channel`, 'POST',
+                    { name: customName, url: customStreamUrl });
+                  setCustomName('');
+                  setCustomStreamUrl('');
+                  pushToast('Custom channel added', 'success');
+                } catch (error) {
+                  pushToast('Custom channel could not be added', 'error', String(error));
+                } finally {
+                  setAddingCustom(false);
+                }
+              }}>
+                <input required value={customName} onChange={event => setCustomName(event.target.value)}
+                  aria-label="Custom channel name" placeholder="Custom channel name"
+                  className="px-2 py-1.5 text-xs border rounded dark:bg-[#111315]" />
+                <input required type="url" value={customStreamUrl} onChange={event => setCustomStreamUrl(event.target.value)}
+                  aria-label="Stream URL" placeholder="Stream URL"
+                  className="px-2 py-1.5 text-xs border rounded dark:bg-[#111315]" />
+                <button disabled={addingCustom} className="px-2 py-1.5 text-xs bg-emerald-600 text-white rounded">Add custom channel</button>
+              </form>
+              <input
                   type="text"
                   value={addChannelSearch}
                   onChange={(e) => setAddChannelSearch(e.target.value)}
@@ -1332,24 +1363,32 @@ export const Playlists: React.FC = () => {
                 </div>
               ) : fixModal.mode === 'stream' ? (
                 <div className="mt-4 space-y-2 max-h-72 overflow-y-auto">
-                  {channelMap[fixModal.channelId].streams.map((s) => (
-                    <button
-                      key={s.id}
-                      onClick={() => {
-                        selectChannelStream(fixModal.channelId, s.id);
-                        setFixModal(null);
-                      }}
-                      className="w-full text-left p-3 rounded-lg border border-neutral-200 dark:border-[#2A3038] hover:border-emerald-500 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
-                          {s.label}
-                        </p>
-                        <p className="text-[11px] font-mono text-neutral-500 truncate">{s.url}</p>
+                  {channelMap[fixModal.channelId].streams.map(source => {
+                    const item = activePlaylist.items.find(i => i.itemId === fixModal.itemId);
+                    if (!item) return null;
+                    const preferred = item.preferredStreamId || channelMap[fixModal.channelId].selectedStreamId;
+                    const fallback = item.fallbackStreamIds ?? [];
+                    const edit = (update: Partial<PlaylistItem>) => updatePlaylist(activePlaylist.id, pl => ({
+                      ...pl, items: pl.items.map(i => i.itemId === item.itemId ? { ...i, ...update } : i),
+                    }));
+                    return <div key={source.id} className="p-3 rounded-lg border border-neutral-200 dark:border-[#2A3038] space-y-2">
+                      <div className="flex justify-between gap-3 text-xs">
+                        <span>{source.label}</span><StreamStatusIndicator status={source.status} compact />
                       </div>
-                      <StreamStatusIndicator status={s.status} compact />
-                    </button>
-                  ))}
+                      <p className="text-[11px] font-mono text-neutral-500 truncate">{source.url}</p>
+                      <div className="flex gap-3 text-xs">
+                        <label><input type="radio" name="primary-stream" checked={preferred === source.id}
+                          disabled={item.streamLocked} onChange={() => edit({ preferredStreamId: source.id,
+                            fallbackStreamIds: fallback.filter(id => id !== source.id) })} /> Preferred</label>
+                        {preferred === source.id ? <label><input type="checkbox" checked={Boolean(item.streamLocked)}
+                          onChange={event => edit({ streamLocked: event.target.checked, preferredStreamId: source.id })} /> Lock</label> :
+                          <label><input type="checkbox" checked={fallback.includes(source.id)}
+                            onChange={event => edit({ fallbackStreamIds: event.target.checked
+                              ? [...fallback, source.id] : fallback.filter(id => id !== source.id) })} />
+                            {fallback.includes(source.id) ? `Fallback ${fallback.indexOf(source.id) + 1}` : 'Add fallback'}</label>}
+                      </div>
+                    </div>;
+                  })}
                 </div>
               ) : (
                 <div className="mt-4 space-y-2 max-h-72 overflow-y-auto">
@@ -1683,17 +1722,10 @@ export const Playlists: React.FC = () => {
             </div>
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-xs font-medium">Or Paste #EXTM3U Content</label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setM3uRaw(
-                      `#EXTM3U\n#EXTINF:-1 tvg-id="BBCNews.uk" group-title="World News",BBC News\nhttps://demo-stream.local/bbc.m3u8\n#EXTINF:-1 tvg-id="NHKWorld.jp" group-title="World News",NHK World-Japan\nhttps://demo-stream.local/nhk.m3u8\n#EXTINF:-1 tvg-id="ArteFR.fr" group-title="Documentaries",ARTE Français\nhttps://demo-stream.local/arte.m3u8`
-                    )
-                  }
-                  className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline"
-                >
-                  Load sample M3U
+                <label className="text-xs font-medium">Or paste M3U content or URL</label>
+                <button type="button" onClick={() => void importInput({ starter: true })}
+                  className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline">
+                  Import XLab USA &amp; Mexico
                 </button>
               </div>
               <textarea

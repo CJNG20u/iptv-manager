@@ -187,7 +187,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         {!isNarrow && (
           <div className="px-4 py-3 border-t border-neutral-200 dark:border-[#242930] text-xs text-neutral-500 dark:text-neutral-400">
             <div className="flex items-center justify-between">
-              <span>{settings.apiMode === 'demo' ? 'Demonstration Mode' : 'Backend Connected'}</span>
+              <span>Manager API</span>
               <span className="font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
                 {settings.apiBasePath}
               </span>
@@ -244,14 +244,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <span className="font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate">
                 {PAGE_TITLES[activePage]}
               </span>
-              {settings.apiMode === 'demo' && (
-                <>
-                  <span className="hidden md:inline text-neutral-300 dark:text-neutral-700">·</span>
-                  <span className="hidden md:inline text-xs text-amber-700 dark:text-amber-400 whitespace-nowrap">
-                    Demonstration dataset (local storage)
-                  </span>
-                </>
-              )}
+
             </div>
           </div>
 

@@ -19,7 +19,6 @@ import {
   formatClockTime,
 } from '../components/ChannelVisuals';
 import { useApp } from '../context/AppContext';
-import { COUNTRIES } from '../data/demoCatalog';
 import { apiClient } from '../services/apiClient';
 import { Channel, EpgProgramme } from '../types/iptv';
 
@@ -28,7 +27,7 @@ const DAY_HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 export const EpgManager: React.FC = () => {
   const {
-    channels,
+    countries: COUNTRIES, channels,
     programmesByChannel,
     playlists,
     jobs,
@@ -150,7 +149,7 @@ export const EpgManager: React.FC = () => {
     const issues = filteredChannels.filter(
       (c) => c.epgIssue === 'incomplete_gaps' || c.epgIssue === 'timezone_mismatch'
     ).length;
-    const coveragePct = total ? Math.round(((verified + partial * 0.5) / total) * 100) : 0;
+    const coveragePct = total ? Math.round((verified / total) * 100) : 0;
     return { total, verified, partial, missing, issues, coveragePct };
   }, [filteredChannels]);
 
@@ -375,6 +374,7 @@ export const EpgManager: React.FC = () => {
                     >
                       <ChannelLogo
                         logoText={ch.logoText}
+                          url={ch.logoUrl}
                         accent={ch.logoAccent}
                         bg={ch.logoBg}
                         size="sm"
@@ -454,7 +454,8 @@ export const EpgManager: React.FC = () => {
                 {/* Timeline Rows */}
                 <div className="divide-y divide-neutral-200 dark:divide-[#242930]">
                   {filteredChannels.map((ch) => {
-                    const progs = (programmesByChannel[ch.id] ?? []).filter((p) => {
+                    const selectedItem = playlists.find(pl => pl.id === playlistFilter)?.items.find(item => item.channelId === ch.id);
+                    const progs = (programmesByChannel[selectedItem?.itemId ?? ch.id] ?? []).filter((p) => {
                       const s = new Date(p.startTime).getTime();
                       const e = new Date(p.endTime).getTime();
                       return e > currentDay.startMs && s < currentDay.endMs;

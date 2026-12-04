@@ -27,9 +27,6 @@ import { apiClient } from '../services/apiClient';
 import {
   buildDeploymentUrls,
   computePlaylistStats,
-  generateHealthJson,
-  generateM3uContent,
-  generateXmltvContent,
   slugify,
   triggerFileDownload,
 } from '../services/playlistSerializer';
@@ -40,9 +37,7 @@ import {
   RefreshIntervalHours,
 } from '../types/iptv';
 
-function randomToken(): string {
-  return 'epg_' + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 6);
-}
+
 
 export const Deployments: React.FC = () => {
   const {
@@ -82,7 +77,7 @@ export const Deployments: React.FC = () => {
   );
   const [preserveLastKnownGood, setPreserveLastKnownGood] = useState(true);
   const [accessTokenEnabled, setAccessTokenEnabled] = useState(false);
-  const [accessToken, setAccessToken] = useState(randomToken());
+  const [accessToken, setAccessToken] = useState('');
 
   // Step 3 Validation
   const [validating, setValidating] = useState(false);
@@ -124,7 +119,7 @@ export const Deployments: React.FC = () => {
     setEpgDurationDays(settings.defaultEpgDurationDays);
     setPreserveLastKnownGood(true);
     setAccessTokenEnabled(false);
-    setAccessToken(randomToken());
+    setAccessToken('');
     setValidationReport(null);
     setWizardStep(1);
     setWizardOpen(true);
@@ -141,7 +136,7 @@ export const Deployments: React.FC = () => {
     setEpgDurationDays(dep.epgDurationDays);
     setPreserveLastKnownGood(dep.preserveLastKnownGood);
     setAccessTokenEnabled(dep.accessTokenEnabled);
-    setAccessToken(dep.accessToken || randomToken());
+    setAccessToken(dep.accessToken);
     setValidationReport(null);
     setWizardStep(2);
     setWizardOpen(true);
@@ -152,9 +147,13 @@ export const Deployments: React.FC = () => {
     if (!pl) return;
     setWizardStep(3);
     setValidating(true);
-    const report = await apiClient.validatePlaylist(pl, channelMap);
-    setValidationReport(report);
-    setValidating(false);
+    try {
+      setValidationReport(await apiClient.validatePlaylist(pl, channelMap));
+    } catch (error) {
+      pushToast('Playlist validation failed', 'error', String(error));
+    } finally {
+      setValidating(false);
+    }
   };
 
   const handleFinalizeDeploy = () => {
@@ -196,49 +195,21 @@ export const Deployments: React.FC = () => {
     window.setTimeout(() => setCopiedUrlKey(null), 1800);
   };
 
-  const handleDownloadEndpoint = (
-    dep: Deployment,
-    kind: 'm3u' | 'xmltv' | 'xmltvGz' | 'health'
-  ) => {
-    const pl = playlists.find((p) => p.id === dep.playlistId);
-    if (!pl) {
-      pushToast('Source playlist was deleted; using metadata only', 'warning');
-      return;
+  const handleDownloadEndpoint = async (dep: Deployment, kind: 'm3u' | 'xmltv' | 'xmltvGz' | 'health') => {
+    const urls = buildDeploymentUrls(settings.serverBaseUrl, dep.slug, dep.accessTokenEnabled, dep.accessToken);
+    try {
+      const publicUrl = new URL(urls[kind]);
+      const response = await fetch(publicUrl.pathname + publicUrl.search);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = publicUrl.pathname.split('/').at(-1) ?? 'playlist';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      pushToast('Download failed', 'error', String(error));
     }
-    const urls = buildDeploymentUrls(
-      settings.serverBaseUrl,
-      dep.slug,
-      dep.accessTokenEnabled,
-      dep.accessToken
-    );
-
-    if (kind === 'm3u') {
-      triggerFileDownload(
-        `${dep.slug}-playlist.m3u`,
-        generateM3uContent(pl, channelMap, urls.xmltv),
-        'audio/x-mpegurl'
-      );
-    } else if (kind === 'xmltv' || kind === 'xmltvGz') {
-      triggerFileDownload(
-        kind === 'xmltv' ? `${dep.slug}-guide.xml` : `${dep.slug}-guide.xml`,
-        generateXmltvContent(pl, channelMap, programmesByChannel),
-        'application/xml'
-      );
-    } else {
-      triggerFileDownload(
-        `${dep.slug}-health.json`,
-        generateHealthJson(
-          dep.name,
-          dep.slug,
-          pl.items,
-          channelMap,
-          dep.lastRefreshedAt,
-          dep.nextScheduledRefreshAt
-        ),
-        'application/json'
-      );
-    }
-    pushToast(`Downloaded ${kind.toUpperCase()} payload for "${dep.name}"`, 'success');
   };
 
   const selectedWizardPlaylist = playlists.find((p) => p.id === selectedPlaylistId) ?? null;
@@ -750,7 +721,7 @@ export const Deployments: React.FC = () => {
                           Optional access token protection
                         </p>
                         <p className="text-xs text-neutral-500">
-                          Require a secret query token on deployed M3U and XMLTV endpoints.
+                          Require a secret query token on all published endpoints.
                         </p>
                       </div>
                       <input
@@ -762,21 +733,7 @@ export const Deployments: React.FC = () => {
                     </label>
 
                     {accessTokenEnabled && (
-                      <div className="flex items-center gap-2 pt-1">
-                        <input
-                          type="text"
-                          value={accessToken}
-                          onChange={(e) => setAccessToken(e.target.value)}
-                          className="flex-1 px-3 py-1.5 text-xs font-mono rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setAccessToken(randomToken())}
-                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B]"
-                        >
-                          Regenerate
-                        </button>
-                      </div>
+                      <p className="text-xs text-neutral-500">The server generates the token. Copy the protected links after publishing.</p>
                     )}
                   </div>
                 </div>

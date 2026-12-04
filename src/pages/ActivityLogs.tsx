@@ -347,7 +347,7 @@ export const ActivityLogs: React.FC = () => {
       <ConfirmDialog
         open={confirmClearOpen}
         title="Clear all activity logs?"
-        description="This removes recorded activity entries from local storage. Active background tasks will continue running."
+        description="This hides the currently displayed entries in this browser session. The server keeps the job history."
         confirmLabel="Clear Logs"
         destructive
         onCancel={() => setConfirmClearOpen(false)}

@@ -1,0 +1,332 @@
+import json
+import logging
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from . import catalog, engine, schedules
+from .playlist import render
+from .probe import probe
+from .store import channel, collect, database, get, initialize, put, timestamp
+
+LOG = logging.getLogger(__name__)
+
+
+class Cancelled(Exception):
+    pass
+
+
+def enqueue(db, kind, title, args, related=None):
+    job = dict(id=uuid4().hex, type=kind, title=title, detail="Waiting for worker",
+               status="queued", startedAt=timestamp(), progress=0, processedItems=0,
+               totalItems=0, relatedId=related, args=args)
+    db.execute("INSERT INTO jobs VALUES (?,?,?,?)",
+               (job["id"], job["status"], job["startedAt"], json.dumps(job)))
+    return job
+
+
+def update(db, job, **patch):
+    job.update(patch)
+    db.execute("UPDATE jobs SET status=?,body=? WHERE id=?",
+               (job["status"], json.dumps(job), job["id"]))
+
+
+def progress(job, detail, count, total):
+    with database() as db:
+        status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        if not status or status[0] == "cancelled":
+            raise Cancelled
+        update(db, job, detail=detail, processedItems=count, totalItems=total,
+               progress=round(100 * count / max(total, 1)))
+
+
+def refresh_schedules(job, pairs, days, start, mode="automatic"):
+    pending = defaultdict(list)
+    end = schedules.window(start, days)
+    errors = set()
+    deadline = time.monotonic() + engine.GRAB_BUDGET
+    for ch, item in pairs:
+        if item.get("enabled") is False:
+            continue
+        feed = ch.get("sourceFeedId") or ch["id"]
+        config = item.get("epgOverride") or ch.get("epgOverride") or {}
+        if config.get("removed"):
+            continue
+        if config.get("customXmltvUrl") and config.get("approved"):
+            if config["customXmltvUrl"].startswith("upload:"):
+                continue
+            try:
+                schedules.retrieve_custom(config["customXmltvUrl"], feed, config["exactXmltvId"], start, days)
+            except Exception:
+                errors.add("Custom XMLTV retrieval failed")
+            continue
+        choices = schedules.mappings(feed)
+        primary = config.get("selectedSuggestionId")
+        if primary or config.get("locked") or mode != "automatic":
+            identities = ([primary] if config.get("approved") else []) + config.get("fallbackProviderIds", [])
+            choices = [(site, row) for key in identities for site, row in choices
+                       if schedules.identity(site, row.get("site_id"), feed) == key]
+        for rank, (site, row) in enumerate(choices):
+            pending[rank, site].append((feed, row))
+        if feed == engine.AZTECA_DELAYED and not config and mode == "automatic":
+            for rank, (site, row) in enumerate(schedules.mappings(engine.AZTECA_NATIONAL)):
+                pending[rank, site].append((engine.AZTECA_NATIONAL, row))
+    combined = defaultdict(dict)
+    for i, ((_, site), rows) in enumerate(sorted(pending.items())):
+        progress(job, f"Checking {site}", i, len(pending))
+        batch = {}
+        with database() as db:
+            history = get(db, "provider_failure", site)
+            if history and history["retry"] > timestamp():
+                errors.add(f"{site}: retry scheduled")
+                continue
+            for feed, row in rows:
+                if engine.has_current_programme(combined[feed], start) and len(
+                        engine.schedule_days(combined[feed], start, days=days)) == days:
+                    continue
+                cached, fetched = schedules.cached(db, site, feed, row.get("site_id"), start, end)
+                if (fetched and datetime.fromisoformat(fetched) > start - timedelta(hours=2)
+                        and len(engine.schedule_days(cached, start, days=days)) == days):
+                    engine.merge_schedule(combined[feed], cached)
+                else:
+                    batch[feed] = row
+        batch_failed = False
+        batch_items = list(batch.items())
+        for offset in range(0, len(batch_items), 25):
+            if time.monotonic() >= deadline:
+                return sorted({*errors, "EPG job reached its retrieval time budget"})
+            try:
+                group = dict(batch_items[offset:offset + 25])
+                retrieved = schedules.retrieve(site, group, start, days)
+                if len(retrieved) < len(group):
+                    errors.add(f"{site}: no usable programmes for one or more exact feeds")
+                for feed, guide in retrieved.items():
+                    engine.merge_schedule(combined[feed], guide)
+            except Exception as exc:
+                LOG.warning("Provider %s failed (%s)", site, type(exc).__name__)
+                errors.add(f"{site}: {type(exc).__name__}")
+                with database() as db:
+                    failures = (history or {}).get("count", 0) + 1
+                    put(db, "provider_failure", dict(id=site, count=failures, retry=(
+                        engine.now() + timedelta(minutes=min(120, 5 * 2 ** min(failures, 5)))).isoformat()))
+                batch_failed = True
+                break
+        if batch and not batch_failed:
+            with database() as db:
+                db.execute("DELETE FROM documents WHERE kind='provider_failure' AND id=?", (site,))
+    return sorted(errors)
+
+
+def check_streams(job, pairs):
+    targets = {}
+    with database() as db:
+        prefs = get(db, "settings", "user") or {}
+        for ch, item in pairs:
+            if item.get("enabled") is False:
+                continue
+            cid = ch["id"]
+            feed = ch.get("sourceFeedId") or cid
+            row = db.execute("SELECT body FROM catalog WHERE id=?", (feed,)).fetchone()
+            latest = json.loads(row[0])["streams"] if row else []
+            known = {source["id"] for source in ch["streams"]}
+            added = [source for source in latest if source["id"] not in known]
+            if added:
+                ch["streams"] += added
+                put(db, "channel", ch)
+            primary = item.get("preferredStreamId") or ch["selectedStreamId"]
+            eligible = {primary, *item.get("fallbackStreamIds", [])}
+            for source in ch["streams"]:
+                if source["id"] in eligible:
+                    targets[cid, source["id"]] = source
+    timeout = max(2, min(int(prefs.get("streamValidationTimeoutSec", 8)), 30))
+    concurrency = max(1, min(int(prefs.get("concurrentValidationLimit", 1)), 4))
+    entries = list(targets.items())
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        for step in range(0, len(entries), concurrency):
+            progress(job, "Checking media availability", step, len(entries))
+            batch = entries[step:step+concurrency]
+            futures = [executor.submit(probe, source, timeout) for _, source in batch]
+            for ((cid, sid), _), future in zip(batch, futures):
+                record_probe(cid, sid, future.result())
+
+
+def record_probe(cid, sid, result):
+    with database() as db:
+        ch = channel(db, cid)
+        if not ch:
+            return
+        for source in ch["streams"]:
+            if source["id"] == sid:
+                source.update(result, lastCheckedAt=result["checkedAt"])
+        if ch["selectedStreamId"] == sid:
+            ch.update(streamStatus=result["status"], lastValidatedAt=result["checkedAt"])
+        put(db, "channel", ch)
+
+
+def selected_stream(ch, item):
+    sources = {source["id"]: source for source in ch["streams"]}
+    primary = sources.get(item.get("preferredStreamId") or ch["selectedStreamId"])
+    if primary and primary["status"] not in {"unavailable", "timeout", "unsupported", "authentication_required"}:
+        return primary
+    for alternative in item.get("fallbackStreamIds", []):
+        source = sources.get(alternative)
+        if source and source["status"] == "verified":
+            return source
+    return primary
+
+
+def publish(job, deployment, playlist, pairs, start, failures):
+    did = deployment["id"]
+    day_count = deployment["epgDurationDays"]
+    entries = []
+    metrics = defaultdict(lambda: defaultdict(int))
+    ids = set()
+    with database() as db:
+        for ch, item in sorted(pairs, key=lambda pair: pair[1]["order"]):
+            if item.get("enabled") is False:
+                continue
+            source = selected_stream(ch, item)
+            if not source:
+                raise ValueError("An enabled playlist item lacks a selected stream")
+            cid = item.get("publishedId") or item.get("sourceFeedId") or ch.get("sourceFeedId") or ch["id"]
+            if cid in ids:
+                cid = f"{cid}~{item['itemId']}"
+            ids.add(cid)
+            guide, provider, fetched = schedules.selected(
+                db, ch, item, playlist.get("epgMatchingMode", "automatic"), start, schedules.window(start, day_count))
+            counts = dict(channels=1, mapped=bool(schedules.mappings(ch.get("sourceFeedId") or ch["id"])),
+                          covered=bool(guide), current=engine.has_current_programme(guide, start),
+                          upcoming=any(slot > start for slot in guide),
+                          allDates=len(engine.schedule_days(guide, start, days=day_count)) == day_count,
+                          programmes=len(guide), workingStreams=source["status"] == "verified",
+                          cached=bool(fetched and fetched < start.isoformat()),
+                          fresh=bool(fetched and fetched >= start.isoformat()))
+            for group in ["total", ch["countryCode"]]:
+                for key, value in counts.items():
+                    metrics[group][key] += value
+            entries.append((item, ch, cid, source, guide))
+        current = get(db, "deployment", did)
+        if not current or db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] == "cancelled":
+            raise Cancelled
+        latest = get(db, "playlist", playlist["id"])
+        if not latest or latest["updatedAt"] != playlist["updatedAt"]:
+            raise Cancelled
+        count = metrics["total"]
+        version = db.execute("SELECT COALESCE(MAX(version),0)+1 FROM releases WHERE deployment=?", (did,)).fetchone()[0]
+        if current["currentVersion"]:
+            previous = db.execute("SELECT health FROM releases WHERE deployment=? AND version=?",
+                                  (did, current["currentVersion"])).fetchone()
+            if previous and failures and count["covered"] < json.loads(previous[0])["coverage"]["covered"]:
+                raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
+        m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"))
+        health = dict(coverage=dict(count), byCountry={k: dict(v) for k, v in metrics.items() if k != "total"},
+                      providerFailures=failures, measuredAt=start.isoformat(), compressedGuideBytes=len(guide))
+        percentage = round(100 * count["covered"] / max(1, count["channels"]))
+        snapshot = dict(versionId=str(version), versionNumber=version, createdAt=timestamp(),
+                        channelCount=count["channels"], epgCoveragePct=percentage,
+                        workingStreams=count["workingStreams"], note=job["title"], itemSnapshot=playlist["items"])
+        db.execute("INSERT INTO releases VALUES (?,?,?,?,?)", (did, version, m3u, guide, json.dumps(health)))
+        current.update(currentVersion=version, channelCount=count["channels"], workingStreams=count["workingStreams"],
+                       epgCoveragePct=percentage, lastRefreshedAt=timestamp(), status=(
+                           "paused" if current["status"] == "paused" else "active"),
+                       nextScheduledRefreshAt=(engine.now() + timedelta(hours=current["refreshIntervalHours"])).isoformat(),
+                       versions=[snapshot, *current["versions"]][:12])
+        put(db, "deployment", current)
+        db.execute("DELETE FROM releases WHERE deployment=? AND version<=?", (did, version - 12))
+    return f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
+
+
+def execute(job):
+    args = job["args"]
+    kind = job["type"]
+    if kind == "catalog_refresh":
+        return f"Indexed {catalog.refresh()} feeds"
+    if kind == "stream_validation":
+        with database() as db:
+            pairs = [(ch, {}) for cid in args["ids"] if (ch := channel(db, cid))]
+        check_streams(job, pairs)
+        return f"Checked {len(args['ids'])} feeds"
+    start = engine.now()
+    if kind in {"epg_retrieval", "channel_discovery", "smart_epg_matching"}:
+        with database() as db:
+            pairs = [(ch, {}) for cid in args["ids"] if (ch := channel(db, cid))]
+        errors = refresh_schedules(job, pairs, 3, start)
+        return "EPG retrieval finished" + (": " + ", ".join(errors) if errors else "")
+    if kind == "deployment_refresh":
+        with database() as db:
+            deployment = get(db, "deployment", args["id"])
+            if not deployment:
+                raise Cancelled
+            playlist = get(db, "playlist", deployment["playlistId"])
+            pairs = [(channel(db, item["channelId"]), item) for item in playlist["items"]]
+        if any(ch is None for ch, _ in pairs):
+            raise ValueError("Playlist references a missing feed")
+        if deployment["autoStreamUpdates"] and args.get("scheduled"):
+            check_streams(job, pairs)
+            with database() as db:
+                pairs = [(channel(db, ch["id"]), item) for ch, item in pairs]
+        errors = []
+        if deployment["autoEpgUpdates"] or not args.get("scheduled"):
+            errors = refresh_schedules(job, pairs, deployment["epgDurationDays"], start,
+                                       playlist.get("epgMatchingMode", "automatic"))
+        progress(job, "Publishing release", 0, 1)
+        return publish(job, deployment, playlist, pairs, start, errors)
+    raise ValueError("Unknown job type")
+
+
+def schedule(db):
+    pending = [json.loads(row[0]) for row in db.execute(
+        "SELECT body FROM jobs WHERE status IN ('queued','running')")]
+    meta = get(db, "settings", "catalog")
+    last_catalog = db.execute("SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'").fetchone()[0]
+    before = engine.now() - timedelta(hours=12 if meta else 0.25)
+    if not last_catalog or last_catalog < before.isoformat():
+        enqueue(db, "catalog_refresh", "Refresh IPTV-org catalogs", {})
+    for dep in collect(db, "deployment"):
+        if (dep["status"] in {"active", "error"} and dep["nextScheduledRefreshAt"] <= timestamp()
+                and (dep["autoEpgUpdates"] or dep["autoStreamUpdates"])
+                and not any(job["relatedId"] == dep["id"] for job in pending)):
+            enqueue(db, "deployment_refresh", "Scheduled playlist refresh",
+                    {"id": dep["id"], "scheduled": True}, dep["id"])
+
+
+def worker():
+    initialize()
+    with database() as db:
+        for row in db.execute("SELECT body FROM jobs WHERE status='running'").fetchall():
+            update(db, json.loads(row[0]), status="queued", detail="Recovered after restart")
+    while True:
+        with database() as db:
+            schedule(db)
+            row = db.execute("SELECT body FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            if row:
+                job = json.loads(row[0])
+                update(db, job, status="running")
+        if not row:
+            time.sleep(4)
+            continue
+        try:
+            result = execute(job)
+            with database() as db:
+                if db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] != "cancelled":
+                    update(db, job, status="completed", progress=100, summary=result, completedAt=timestamp())
+        except Cancelled:
+            with database() as db:
+                update(db, job, status="cancelled", completedAt=timestamp())
+        except Exception as exc:
+            LOG.warning("Job %s failed (%s)", job["id"], type(exc).__name__)
+            with database() as db:
+                update(db, job, status="failed", summary=str(exc) if type(exc) is ValueError else type(exc).__name__,
+                       completedAt=timestamp())
+                if job["type"] == "deployment_refresh":
+                    dep = get(db, "deployment", job["relatedId"])
+                    if dep:
+                        dep.update(status="error", nextScheduledRefreshAt=(
+                            engine.now() + timedelta(minutes=30)).isoformat())
+                        put(db, "deployment", dep)
+
+
+if __name__ == "__main__":
+    worker()

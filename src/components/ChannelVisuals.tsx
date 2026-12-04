@@ -15,11 +15,12 @@ import { MATCH_STATUS_META } from '../services/smartEpgMatcher';
  */
 export const ChannelLogo: React.FC<{
   logoText: string;
+  url?: string;
   accent: string;
   bg?: string;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   className?: string;
-}> = ({ logoText, accent, bg, size = 'md', className = '' }) => {
+}> = ({ logoText, url, accent, bg, size = 'md', className = '' }) => {
   const dimensions = {
     xs: 'w-7 h-7 text-[10px] rounded-md',
     sm: 'w-9 h-9 text-[11px] rounded-lg',
@@ -46,6 +47,9 @@ export const ChannelLogo: React.FC<{
         <rect x="0" y="0" width="40" height="3" fill={accent} />
       </svg>
       <span className="relative z-10 px-1 truncate">{logoText}</span>
+      {url && /^https?:\/\//i.test(url) && <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer"
+        className="absolute inset-0 z-20 h-full w-full object-contain bg-white"
+        onError={event => { event.currentTarget.style.display = 'none'; }} />}
     </div>
   );
 };
@@ -76,7 +80,8 @@ export const StreamStatusIndicator: React.FC<{
   return (
     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
       <MinusCircle className="w-3.5 h-3.5 shrink-0" />
-      <span>Not tested</span>
+      <span>{{ not_tested: 'Not tested', reachable: 'Reachable', timeout: 'Timeout',
+        unsupported: 'Unsupported', authentication_required: 'Authentication required' }[status]}</span>
     </span>
   );
 };

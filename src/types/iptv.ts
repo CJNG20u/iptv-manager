@@ -9,9 +9,9 @@ export type PageId =
 
 export type ThemeMode = 'dark' | 'light' | 'system';
 
-export type ApiConnectionMode = 'demo' | 'backend';
+export type ApiConnectionMode = 'backend';
 
-export type DataProvenance = 'demo' | 'verified_backend';
+export type DataProvenance = 'verified_backend';
 
 export type ChannelCategory =
   | 'Movies'
@@ -48,10 +48,10 @@ export const ALL_CATEGORIES: ChannelCategory[] = [
   'Classic',
 ];
 
-export type StreamStatus = 'verified' | 'unavailable' | 'not_tested';
+export type StreamStatus = 'verified' | 'unavailable' | 'not_tested' | 'reachable' | 'timeout' | 'unsupported' | 'authentication_required';
 export type EpgStatus = 'verified' | 'partial' | 'missing' | 'not_tested';
 export type StreamResolution = '4K' | '1080p' | '720p' | '576i' | '480p' | 'Unknown';
-export type ChannelScope = 'national' | 'local';
+export type ChannelScope = 'national' | 'local' | 'unknown';
 
 // Smart EPG Matching Types
 export type EpgMatchStatus =
@@ -67,6 +67,8 @@ export type EpgMatchStatus =
 export type EpgMatchingMode = 'automatic' | 'review_required' | 'manual';
 
 export interface EpgMatchSuggestion {
+  programmes?: EpgProgramme[];
+
   suggestionId: string;
   providerId: string;
   providerName: string;
@@ -148,6 +150,8 @@ export interface StreamSource {
 }
 
 export interface EpgProviderMatch {
+  providerSite?: string;
+  providerChannelId?: string;
   providerId: string;
   providerName: string;
   xmltvId: string;
@@ -186,6 +190,8 @@ export interface ChannelFeed {
 }
 
 export interface Channel {
+  logoUrl?: string;
+  epgOverride?: ChannelEpgMappingConfig;
   id: string; // e.g., "BBCNews.uk"
   name: string;
   network?: string;
@@ -221,6 +227,10 @@ export interface Channel {
 }
 
 export interface PlaylistItem {
+  enabled?: boolean;
+  customLogoUrl?: string;
+  streamLocked?: boolean;
+  fallbackStreamIds?: string[];
   itemId: string;
   channelId: string;
   order: number;
@@ -334,7 +344,7 @@ export interface EpgProviderConfig {
   priority: number;
   regions: string;
   url?: string;
-  status: 'ready' | 'rate_limited' | 'disabled' | 'demo_adapter';
+  status: 'ready' | 'rate_limited' | 'disabled';
   channelsSupported: number;
 }
 

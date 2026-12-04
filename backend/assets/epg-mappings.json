@@ -1,0 +1,206 @@
+[
+  {
+    "channel": "AzCinema.mx@SD",
+    "site": "gatotv.com",
+    "site_id": "cinema",
+    "evidence": "GatoTV identifies Canal Cinema as TV Azteca Cinema, formerly Az Cinema."
+  },
+  {
+    "channel": "Azteca7.mx@SD",
+    "site": "tvpassport.com",
+    "site_id": "azteca-xhimt-mexico-city-mexico/14828",
+    "evidence": "XHIMT Mexico City exact station listing publishes individual programmes; the generic Azteca 7 listing only repeats a placeholder."
+  },
+  {
+    "channel": "AztecaUno.mx@Plus1",
+    "site": "gatotv.com",
+    "site_id": "azteca_uno_1h",
+    "evidence": "Canal Azteca Uno -1 Hora — Samsung and TV Azteca name the delayed OTT service -1 Hora. Its programmes air one hour later than the main signal. https://news.samsung.com/mx/en-samsung-tv-plus-sabemos-lo-que-te-gusta-y-por-eso-traemos-mas-contenido-de-tv-azteca-para-los-hogares-mexicanos"
+  },
+  {
+    "channel": "AztecaUno.mx@SD",
+    "site": "tvpassport.com",
+    "site_id": "azteca-uno/32870",
+    "evidence": "Azteca Uno — National Azteca Uno; excludes the separate +1 feed."
+  },
+  {
+    "channel": "BarkTV.us@SD",
+    "site": "xumo.tv",
+    "site_id": "150#99951409",
+    "evidence": "Bark TV — Bark TV dedicated network."
+  },
+  {
+    "channel": "Canal5.mx@SD",
+    "site": "gatotv.com",
+    "site_id": "5_mexico",
+    "evidence": "Canal 5 de México (XHGC) — National Mexican XHGC feed."
+  },
+  {
+    "channel": "Canal5.mx@SD",
+    "site": "tvpassport.com",
+    "site_id": "canal-5-xhgc-mexico-city-mx/30991",
+    "evidence": "Canal 5 (XHGC) Mexico City, MX — XHGC is the Mexico City origin of the national feed."
+  },
+  {
+    "channel": "CartoonNetwork.us@West",
+    "site": "ontvtonight.com",
+    "site_id": "us#69045179/cartoon-network-west",
+    "evidence": "On TV Tonight identifies the US West feed; TVPassport supplies the Pacific feed as primary."
+  },
+  {
+    "channel": "Charge.us@SD",
+    "site": "tvinsider.com",
+    "site_id": "charge",
+    "evidence": "TV Insider lists the national Charge! network."
+  },
+  {
+    "channel": "Cinemax.us@West",
+    "site": "ontvtonight.com",
+    "site_id": "us#69035783/cinemax-west",
+    "evidence": "On TV Tonight identifies the US West feed; TVPassport supplies the Pacific feed as primary."
+  },
+  {
+    "channel": "CinemaxClassics.us@East",
+    "site": "ontvtonight.com",
+    "site_id": "us#69050054/cinemax-classics-east",
+    "evidence": "The provider explicitly labels Cinemax Classics East."
+  },
+  {
+    "channel": "CinemaxClassics.us@East",
+    "site": "tvpassport.com",
+    "site_id": "5-star-max--eastern/636",
+    "evidence": "Cinemax Classics - Eastern — 5StarMax was renamed Cinemax Classics; explicitly Eastern."
+  },
+  {
+    "channel": "CinemaxHits.us@East",
+    "site": "ontvtonight.com",
+    "site_id": "us#69046789/cinemax-hits-east",
+    "evidence": "The provider explicitly labels Cinemax Hits East."
+  },
+  {
+    "channel": "CinemaxHits.us@East",
+    "site": "tvpassport.com",
+    "site_id": "moremax-eastern/634",
+    "evidence": "Cinemax Hits Eastern — MoreMax was renamed Cinemax Hits; explicitly Eastern."
+  },
+  {
+    "channel": "Comet.us@SD",
+    "site": "tvinsider.com",
+    "site_id": "comet",
+    "evidence": "TV Insider lists the national Comet network."
+  },
+  {
+    "channel": "DiscoveryHomeHealthLatinAmerica.mx@South",
+    "site": "gatotv.com",
+    "site_id": "discovery_home_and_health_argentina",
+    "evidence": "The Argentina schedule corresponds to the IPTV-org South feed covering Argentina, Paraguay and Uruguay."
+  },
+  {
+    "channel": "FNX.us@SD",
+    "site": "ontvtonight.com",
+    "site_id": "us#1719454191/fnx",
+    "evidence": "FNX — National First Nations Experience listing."
+  },
+  {
+    "channel": "Fox.us@WTVT",
+    "site": "xumo.tv",
+    "site_id": "400#99951416",
+    "evidence": "FOX LOCAL Tampa Bay — FOX LOCAL Tampa Bay is the digital local-news feed; OTA FOX listings differ."
+  },
+  {
+    "channel": "FunRoads.us@SD",
+    "site": "tvpassport.com",
+    "site_id": "fun-roads/36572",
+    "evidence": "Fun Roads — Dedicated national Fun Roads listing."
+  },
+  {
+    "channel": "GreatEntertainmentTelevision.us@SD",
+    "site": "ontvtonight.com",
+    "site_id": "us#930693946/great-entertainment-television-great",
+    "evidence": "Great Entertainment Television (great.) — National great. network."
+  },
+  {
+    "channel": "LasEstrellas.mx@SD",
+    "site": "gatotv.com",
+    "site_id": "de_las_estrellas_mexico",
+    "evidence": "Canal 2 de México (Canal Las Estrellas - XEW) — Unshifted Mexico XEW feed."
+  },
+  {
+    "channel": "LasEstrellas.mx@SD",
+    "site": "tvpassport.com",
+    "site_id": "las-estrellas-xew-mexico-city/33601",
+    "evidence": "Las Estrellas (XEW) Mexico City — National Mexican XEW origin; excludes the West and international feeds."
+  },
+  {
+    "channel": "MeTVToons.us@SD",
+    "site": "tvinsider.com",
+    "site_id": "metv-toons",
+    "evidence": "MeTV Toons — National MeTV Toons listing."
+  },
+  {
+    "channel": "Movies.us@KPVMLD",
+    "site": "ontvtonight.com",
+    "site_id": "us#1992041053/kpvm-movies",
+    "evidence": "KPVM Movies! — Station-specific KPVM Movies! listing."
+  },
+  {
+    "channel": "Movies.us@SD",
+    "site": "tvpassport.com",
+    "site_id": "movies/11047",
+    "evidence": "Movies! — National Movies! network listing."
+  },
+  {
+    "channel": "MultiPremier.mx@SD",
+    "site": "gatotv.com",
+    "site_id": "multipremier",
+    "evidence": "GatoTV lists the original Multipremier channel separately from other Premier services."
+  },
+  {
+    "channel": "Nosey.us@UK",
+    "site": "pluto.tv",
+    "site_id": "5dc2ba1a9c91420009db4858",
+    "evidence": "Nosey — The selected UK stream URL contains this exact Pluto channel ID, distinct from the US feed."
+  },
+  {
+    "channel": "Outlaw.us@WGGSTV",
+    "site": "tvpassport.com",
+    "site_id": "scripps-news-wggs-tv2-greenville-sc/11518",
+    "evidence": "Outlaw (WGGS-TV2) Greenville, SC — Provider title identifies WGGS-TV2 Outlaw; the historical slug remains Scripps News."
+  },
+  {
+    "channel": "ReelzFamousInfamous.us@HD",
+    "site": "xumo.tv",
+    "site_id": "100#99991368",
+    "evidence": "REELZ Famous & Infamous — The selected stream URL identifies Xumo distribution."
+  },
+  {
+    "channel": "Roar.us@SD",
+    "site": "ontvtonight.com",
+    "site_id": "us#4456429102/roar",
+    "evidence": "ROAR — National ROAR network."
+  },
+  {
+    "channel": "Roar.us@SD",
+    "site": "tvinsider.com",
+    "site_id": "tbd",
+    "evidence": "TBD — Original network slug TBD; ROAR is the successor on the Sinclair TBD stream."
+  },
+  {
+    "channel": "SYFY.us@East",
+    "site": "tvguide.com",
+    "site_id": "9200004316",
+    "evidence": "Syfy — Upstream Syfy.us@East is the same East US feed with different capitalization."
+  },
+  {
+    "channel": "XEJTDT.mx@SD",
+    "site": "ontvtonight.com",
+    "site_id": "us#797189703/xej-canal-9-hdtv-ch",
+    "evidence": "XEJ Canal 9 HDTV CH — XEJ Canal 9 Ciudad Juárez; distinct from the national Nueve and San Luis Potosí Nueve TV."
+  },
+  {
+    "channel": "XHIJTDT.mx@SD",
+    "site": "ontvtonight.com",
+    "site_id": "us#797263398/xhij-canal-44-hdtv-ch",
+    "evidence": "XHIJ Canal 44 HDTV CH — XHIJ main Canal 44 service, Ciudad Juárez; excludes its two-hour delay."
+  }
+]

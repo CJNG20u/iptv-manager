@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { getCurrentAndNextProgramme } from '../data/demoCatalog';
+import { getCurrentAndNextProgramme } from '../services/programmes';
 import { apiClient } from '../services/apiClient';
 import {
   ChannelLogo,
@@ -137,14 +137,7 @@ export const ChannelDetailsModal: React.FC = () => {
     setSearchingStreams(false);
   };
 
-  const handleStartPreview = () => {
-    if (!activeStream || activeStream.status === 'unavailable') {
-      setPreviewState('unsupported');
-      return;
-    }
-    // Never make direct browser requests to IPTV origins; show graceful built-in preview state
-    setPreviewState('playing_test');
-  };
+  const handleStartPreview = () => setPreviewState(activeStream ? 'playing_test' : 'unsupported');
 
   return (
     <div
@@ -280,119 +273,18 @@ export const ChannelDetailsModal: React.FC = () => {
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           {activeTab === 'overview' && (
             <>
-              {/* Video Preview Player (Graceful Demo / Format Handling) */}
-              <div className="rounded-xl overflow-hidden border border-neutral-200 dark:border-[#272C33] bg-[#0D0F12]">
-                <div className="aspect-video relative flex flex-col items-center justify-center p-6 text-center">
-                  {previewState === 'idle' && (
-                    <>
-                      <ChannelLogo
-                        logoText={channel.logoText}
-                        accent={channel.logoAccent}
-                        bg={channel.logoBg}
-                        size="xl"
-                      />
-                      <p className="mt-4 text-sm font-medium text-neutral-100">
-                        {activeStream?.format} Stream Preview ({activeStream?.resolution})
-                      </p>
-                      <p className="mt-1 text-xs text-neutral-400 max-w-md">
-                        In Docker deployment, the backend proxies HLS streams safely. Click below to test the player component in demonstration mode.
-                      </p>
-                      <div className="mt-4 flex items-center gap-2">
-                        <button
-                          onClick={handleStartPreview}
-                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
-                        >
-                          <Play className="w-3.5 h-3.5" />
-                          <span>Launch Preview</span>
-                        </button>
-                        <button
-                          onClick={() => setPreviewState('unsupported')}
-                          className="px-3 py-2 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/15 text-neutral-200"
-                        >
-                          Simulate Format Error
-                        </button>
-                      </div>
-                    </>
-                  )}
-
-                  {previewState === 'playing_test' && (
-                    <div className="absolute inset-0 flex flex-col justify-between bg-gradient-to-br from-[#13171D] via-[#0E1115] to-[#111917] p-5">
-                      <div className="flex items-center justify-between text-xs text-neutral-300">
-                        <span className="font-mono">
-                          DEMO PREVIEW · {activeStream?.codec} · {activeStream?.resolution}
-                        </span>
-                        <span className="font-mono tabular-nums text-emerald-400">
-                          {activeStream?.bitrateKbps ? `${(activeStream.bitrateKbps / 1000).toFixed(1)} Mbps` : 'Adaptive'}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-col items-center justify-center my-auto">
-                        <div className="flex items-center gap-3">
-                          <Radio className="w-6 h-6 text-emerald-400" />
-                          <span className="text-lg font-display font-bold text-white">
-                            {channel.name}
-                          </span>
-                        </div>
-                        <p className="mt-2 text-xs text-neutral-300 max-w-sm">
-                          {current
-                            ? `Now airing: ${current.title} (${formatClockTime(current.startTime)}–${formatClockTime(current.endTime)})`
-                            : 'Broadcast test pattern active — direct external IPTV requests are disabled in browser demo mode.'}
-                        </p>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/10">
-                        <div className="flex items-center gap-2">
-                          <button
-                            onClick={() => setPreviewState('idle')}
-                            className="px-2.5 py-1 text-xs rounded bg-white/10 hover:bg-white/20 text-white"
-                          >
-                            Stop
-                          </button>
-                          <button
-                            onClick={() => setMuted((m) => !m)}
-                            className="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
-                            aria-label={muted ? 'Unmute preview' : 'Mute preview'}
-                          >
-                            {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                          </button>
-                        </div>
-                        <span className="text-[11px] font-mono text-neutral-400 truncate max-w-[260px]">
-                          {activeStream?.url}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-
-                  {previewState === 'unsupported' && (
-                    <div className="max-w-md text-center">
-                      <AlertCircle className="w-8 h-8 text-amber-400 mx-auto" />
-                      <p className="mt-3 text-sm font-semibold text-neutral-100">
-                        Stream Preview Unavailable in Browser
-                      </p>
-                      <p className="mt-1.5 text-xs text-neutral-400 leading-relaxed">
-                        {activeStream?.status === 'unavailable'
-                          ? activeStream.errorMessage || 'Origin returned an error during validation.'
-                          : 'MPEG-TS / HEVC codecs or CORS-restricted origins require external IPTV players (VLC, TiviMate, Jellyfin) or backend HLS remuxing.'}
-                      </p>
-                      <div className="mt-4 flex items-center justify-center gap-2">
-                        <button
-                          onClick={() => setActiveTab('sources')}
-                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
-                        >
-                          Switch Stream Source
-                        </button>
-                        <button
-                          onClick={() => setPreviewState('idle')}
-                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-white/10 text-neutral-200 hover:bg-white/15"
-                        >
-                          Reset Player
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+              <div className="rounded-xl overflow-hidden border border-neutral-200 dark:border-[#272C33] bg-[#0D0F12] text-white">
+                {previewState === 'playing_test' && activeStream ? (
+                  <video src={activeStream.url} controls autoPlay className="aspect-video w-full"
+                    onError={() => setPreviewState('unsupported')} />
+                ) : (
+                  <div className="aspect-video flex flex-col items-center justify-center gap-3">
+                    <ChannelLogo logoText={channel.logoText} accent={channel.logoAccent} bg={channel.logoBg} url={channel.logoUrl} size="xl" />
+                    <p>{previewState === 'unsupported' ? 'Playback unavailable in this browser' : 'Stream preview'}</p>
+                    {activeStream && <button className="rounded-lg bg-emerald-600 px-4 py-2 text-sm" onClick={handleStartPreview}>Launch Preview</button>}
+                  </div>
+                )}
               </div>
-
               {/* Technical Identifiers & Regional Feed Info */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
                 <div className="p-4 rounded-xl border border-neutral-200 dark:border-[#242930] bg-neutral-50/50 dark:bg-[#171A1D]">

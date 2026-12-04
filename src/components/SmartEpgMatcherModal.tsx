@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { apiClient } from '../services/apiClient';
+import { apiClient, request } from '../services/apiClient';
 import {
   generateSuggestionPreviewSchedule,
   resolvePlaylistItemEpgConfig,
@@ -41,8 +41,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
     updateSmartEpgConfig,
     removeSmartEpgMapping,
     resetToAutoSmartEpgMapping,
-    addCustomEpgSuggestion,
     pushToast,
+    findChannelEpg, jobs,
   } = useApp();
 
   const channel = smartMatchTarget ? channelMap[smartMatchTarget.channelId] : null;
@@ -72,11 +72,14 @@ export const SmartEpgMatcherModal: React.FC = () => {
   const [searchingManual, setSearchingManual] = useState(false);
   const [customUrl, setCustomUrl] = useState('');
   const [customXmltvId, setCustomXmltvId] = useState('');
+  const [customFile, setCustomFile] = useState<File | null>(null);
+  const [customLoading, setCustomLoading] = useState(false);
   const [customProviderLabel, setCustomProviderLabel] = useState('Custom XMLTV Feed');
 
   // Warning confirmation when user picks an incompatible regional/country/timezone match
   const [mismatchConfirm, setMismatchConfirm] = useState<EpgMatchSuggestion | null>(null);
 
+  const lastCompletedEpg = jobs.find(job => job.type === 'epg_retrieval' && job.status === 'completed')?.id;
   useEffect(() => {
     if (!channel) return;
     let cancelled = false;
@@ -95,12 +98,18 @@ export const SmartEpgMatcherModal: React.FC = () => {
         res.suggestions[1]?.suggestionId ?? null,
       ]);
       setLoadingSuggestions(false);
+    }).catch(error => {
+      if (!cancelled) {
+        setLoadingSuggestions(false);
+        setSuggestions([]);
+        pushToast('Could not load EPG mappings', 'error', error.message);
+      }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [channel, activeMode]);
+  }, [channel?.id, activeMode, lastCompletedEpg]);
 
   const currentConfig = useMemo(() => {
     if (!channel) return null;
@@ -183,48 +192,42 @@ export const SmartEpgMatcherModal: React.FC = () => {
   const handleManualSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     setSearchingManual(true);
-    const res = await apiClient.searchEpgMappings(channel, manualQuery);
-    setManualResults(res);
-    setSearchingManual(false);
+    try {
+      setManualResults(await apiClient.searchEpgMappings(channel, manualQuery));
+    } catch (error) {
+      pushToast('Provider search failed', 'error', String(error));
+    } finally {
+      setSearchingManual(false);
+    }
   };
 
-  const handleAddCustomXmltv = (e: React.FormEvent) => {
+  const handleAddCustomXmltv = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customUrl.trim() || !customXmltvId.trim()) return;
-    const customSug: EpgMatchSuggestion = {
-      suggestionId: `sug-custom-${Date.now()}`,
-      providerId: `custom-${Date.now().toString().slice(-4)}`,
-      providerName: customProviderLabel.trim() || 'Custom XMLTV Source',
-      providerChannelName: `${channel.name} (Custom XMLTV)`,
-      exactXmltvId: customXmltvId.trim(),
-      providerChannelId: `custom:${customXmltvId.trim()}`,
-      countryCode: channel.countryCode,
-      countryName: channel.countryName,
-      countryFlag: channel.countryFlag,
-      language: channel.language,
-      regionalFeed: channel.feed.regionLabel,
-      timezone: channel.feed.timezone,
-      timezoneOffsetHours: channel.feed.timezoneOffsetHours,
-      identityConfidence: 75,
-      scheduleAvailable: false,
-      scheduleCoverageHours: 0,
-      availableScheduleDates: [],
-      currentProgramme: null,
-      upcomingProgramme: null,
-      lastSuccessfulRetrieval: null,
-      matchStatus: 'unverified_source',
-      matchReason: `Custom XMLTV URL (${customUrl.trim()}) added manually; awaiting backend XMLTV fetch & schedule validation.`,
-      rankScore: 50,
-      isCustom: true,
-      customXmltvUrl: customUrl.trim(),
-      provenance: 'demo',
-    };
-    addCustomEpgSuggestion(channel.id, customSug);
-    setSuggestions((prev) => [customSug, ...prev]);
-    setCustomUrl('');
-    setCustomXmltvId('');
-    setActiveTab('suggestions');
-    pushToast('Custom XMLTV mapping candidate added', 'success', 'Marked as Unverified source until validated.');
+    if ((!customFile && !customUrl.trim()) || !customXmltvId.trim()) return;
+    setCustomLoading(true);
+    try {
+      if (customFile && customFile.size > 14 * 1024 * 1024) throw new Error('XMLTV file exceeds 14 MB');
+      const dataUrl = customFile ? await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = reject;
+        reader.readAsDataURL(customFile);
+      }) : '';
+      const candidate = await request<EpgMatchSuggestion>(`/epg/custom/${encodeURIComponent(channel.id)}`, 'POST', {
+        url: customUrl.trim(), xmltvId: customXmltvId.trim(), name: customProviderLabel.trim(),
+        file: dataUrl.split(',')[1],
+      });
+      setSuggestions(prev => [candidate, ...prev.filter(item => item.suggestionId !== candidate.suggestionId)]);
+      setPreviewSuggestionId(candidate.suggestionId);
+      setCustomUrl('');
+      setCustomXmltvId('');
+      setCustomFile(null);
+      setActiveTab('suggestions');
+    } catch (error) {
+      pushToast('XMLTV validation failed', 'error', String(error));
+    } finally {
+      setCustomLoading(false);
+    }
   };
 
   const toggleCompareCandidate = (sugId: string) => {
@@ -250,6 +253,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
           <div className="flex items-start gap-3.5 min-w-0">
             <ChannelLogo
               logoText={channel.logoText}
+                          url={channel.logoUrl}
               accent={channel.logoAccent}
               bg={channel.logoBg}
               size="md"
@@ -295,9 +299,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline text-[11px] text-amber-700 dark:text-amber-400 mr-2">
-              Demonstration matching data
-            </span>
+            <button type="button" className="px-2 py-1 text-xs rounded border"
+              onClick={() => void findChannelEpg(channel.id)}>Retrieve schedules</button>
             <button
               onClick={() => openSmartEpgMatcher(null)}
               className="p-2 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-[#1F242A]"
@@ -464,10 +467,9 @@ export const SmartEpgMatcherModal: React.FC = () => {
                   suggestions.map((sug, index) => {
                     const isSelected =
                       !currentConfig.removed &&
-                      currentConfig.providerId === sug.providerId &&
-                      currentConfig.exactXmltvId === sug.exactXmltvId;
+                      currentConfig.selectedSuggestionId === sug.suggestionId;
                     const isPreviewed = previewSuggestionId === sug.suggestionId;
-                    const isFallback = currentConfig.fallbackProviderIds.includes(sug.providerId);
+                    const isFallback = currentConfig.fallbackProviderIds.includes(sug.suggestionId);
                     const inCompare =
                       compareIds[0] === sug.suggestionId || compareIds[1] === sug.suggestionId;
 
@@ -534,7 +536,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
                             {!isSelected && (
                               <button
                                 type="button"
-                                onClick={() => handleToggleFallback(sug.providerId)}
+                                onClick={() => handleToggleFallback(sug.suggestionId)}
                                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
                                   isFallback
                                     ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
@@ -901,10 +903,10 @@ export const SmartEpgMatcherModal: React.FC = () => {
               >
                 <div>
                   <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
-                    Add Custom XMLTV URL & Channel ID
+                    Add Custom XMLTV Source
                   </h3>
                   <p className="text-xs text-neutral-500 mt-0.5">
-                    Point this channel to an external or self-hosted XMLTV guide file. Added as Unverified source until fetched by backend.
+                    Enter a guide URL or upload an XMLTV file. The server checks for programmes under the exact channel ID.
                   </p>
                 </div>
 
@@ -923,13 +925,18 @@ export const SmartEpgMatcherModal: React.FC = () => {
                   <label className="block text-xs font-medium mb-1">XMLTV Source URL</label>
                   <input
                     type="url"
-                    required
+                    required={!customFile}
                     value={customUrl}
                     onChange={(e) => setCustomUrl(e.target.value)}
                     placeholder="http://192.168.1.50:8080/epg/local.xml"
                     className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-white dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
                   />
                 </div>
+
+                <label className="block text-xs font-medium">Or upload XMLTV
+                  <input type="file" accept=".xml,.gz" className="mt-1 block w-full"
+                    onChange={event => setCustomFile(event.target.files?.[0] ?? null)} />
+                </label>
 
                 <div>
                   <label className="block text-xs font-medium mb-1">Exact XMLTV Channel ID</label>
@@ -948,7 +955,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
                   className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>Add Custom XMLTV Candidate</span>
+                  <span>{customLoading ? 'Validating XMLTV…' : 'Validate XMLTV Candidate'}</span>
                 </button>
               </form>
             </div>

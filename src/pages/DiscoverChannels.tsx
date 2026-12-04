@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarSearch,
   Check,
@@ -27,9 +27,9 @@ import {
   formatClockTime,
 } from '../components/ChannelVisuals';
 import { useApp } from '../context/AppContext';
-import { COUNTRIES, getCurrentAndNextProgramme } from '../data/demoCatalog';
+import { getCurrentAndNextProgramme } from '../services/programmes';
+import { request } from '../services/apiClient';
 import {
-  ALL_CATEGORIES,
   Channel,
   ChannelCategory,
   ChannelScope,
@@ -40,7 +40,7 @@ import {
 
 export const DiscoverChannels: React.FC = () => {
   const {
-    channels,
+    countries: COUNTRIES, catalogCategories, catalogLanguages: languages, rememberChannels,
     programmesByChannel,
     playlists,
     jobs,
@@ -66,8 +66,8 @@ export const DiscoverChannels: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState<'All' | ChannelCategory>('All');
   const [selectedLanguage, setSelectedLanguage] = useState<string>('All');
   const [selectedResolution, setSelectedResolution] = useState<'All' | StreamResolution>('All');
-  const [selectedEpgFilter, setSelectedEpgFilter] = useState<'All' | 'has_epg' | EpgStatus>('All');
-  const [selectedStreamFilter, setSelectedStreamFilter] = useState<'All' | StreamStatus>('All');
+  const [selectedEpgFilter, setSelectedEpgFilter] = useState<'All' | 'potential' | 'has_epg' | EpgStatus>('All');
+  const [selectedStreamFilter, setSelectedStreamFilter] = useState<'All' | 'available' | StreamStatus>('All');
   const [selectedScope, setSelectedScope] = useState<'All' | ChannelScope>('All');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
 
@@ -85,65 +85,39 @@ export const DiscoverChannels: React.FC = () => {
 
   const countryBtnRef = useRef<HTMLDivElement | null>(null);
 
-  const languages = useMemo(
-    () => Array.from(new Set(channels.map((c) => c.language))).sort(),
-    [channels]
-  );
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [more, setMore] = useState(false);
+  const [page, setPage] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const query = new URLSearchParams({
+    q: searchQuery.trim(), countries: selectedCountries.join(','), category: selectedCategory,
+    language: selectedLanguage, resolution: selectedResolution, scope: selectedScope,
+    stream_status: selectedStreamFilter, epg_status: selectedEpgFilter,
+  }).toString();
+  const completedJobs = jobs.filter(j => j.status === 'completed').map(j => j.id).join(',');
+  useEffect(() => setPage(0), [query]);
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    setLoadError('');
+    request<{ channels: Channel[]; more: boolean }>(`/catalog?${query}&page=${page}`)
+      .then(result => {
+        if (!current) return;
+        setChannels(result.channels);
+        setMore(result.more);
+        rememberChannels(result.channels);
+      })
+      .catch(error => { if (current) { setChannels([]); setLoadError(error.message); } })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [query, page, completedJobs, rememberChannels]);
 
-  const countryChannelCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const c of channels) {
-      counts[c.countryCode] = (counts[c.countryCode] || 0) + 1;
-    }
-    return counts;
-  }, [channels]);
-
-  const filteredCountries = useMemo(() => {
-    const q = countrySearch.trim().toLowerCase();
-    return COUNTRIES.filter((c) => {
-      if (!countryChannelCounts[c.code]) return false;
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        c.code.toLowerCase().includes(q) ||
-        c.region.toLowerCase().includes(q)
-      );
-    });
-  }, [countrySearch, countryChannelCounts]);
-
-  const filteredChannels = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return channels.filter((ch) => {
-      if (selectedCountries.length > 0 && !selectedCountries.includes(ch.countryCode)) {
-        return false;
-      }
-      if (selectedCategory !== 'All' && ch.category !== selectedCategory) return false;
-      if (selectedLanguage !== 'All' && ch.language !== selectedLanguage) return false;
-      if (selectedResolution !== 'All' && ch.resolution !== selectedResolution) return false;
-      if (selectedScope !== 'All' && ch.scope !== selectedScope) return false;
-      if (selectedStreamFilter !== 'All' && ch.streamStatus !== selectedStreamFilter) return false;
-      if (selectedEpgFilter === 'has_epg') {
-        if (ch.epgStatus !== 'verified' && ch.epgStatus !== 'partial') return false;
-      } else if (selectedEpgFilter !== 'All' && ch.epgStatus !== selectedEpgFilter) {
-        return false;
-      }
-      if (q) {
-        const hay = `${ch.name} ${ch.id} ${ch.countryName} ${ch.category} ${ch.language} ${ch.network ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [
-    channels,
-    searchQuery,
-    selectedCountries,
-    selectedCategory,
-    selectedLanguage,
-    selectedResolution,
-    selectedScope,
-    selectedStreamFilter,
-    selectedEpgFilter,
-  ]);
+  const filteredCountries = COUNTRIES.filter(c =>
+    `${c.name} ${c.code}`.toLowerCase().includes(countrySearch.trim().toLowerCase()));
+  const countryChannelCounts: Record<string, number> = {};
+  for (const ch of channels) countryChannelCounts[ch.countryCode] = (countryChannelCounts[ch.countryCode] || 0) + 1;
+  const filteredChannels = channels;
 
   const activeDiscoveryJob = jobs.find(
     (j) => j.type === 'channel_discovery' && j.status === 'running'
@@ -223,6 +197,8 @@ export const DiscoverChannels: React.FC = () => {
   const handleSingleTestStream = async (ch: Channel) => {
     setTestingChannelId(ch.id);
     await testChannelStream(ch.id);
+    const result = await request<{ channels: Channel[] }>(`/catalog?${query}&page=${page}`).catch(() => null);
+    if (result) setChannels(result.channels);
     setTestingChannelId(null);
   };
 
@@ -447,8 +423,8 @@ export const DiscoverChannels: React.FC = () => {
               onChange={(e) => setSelectedCategory(e.target.value as 'All' | ChannelCategory)}
               className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038] text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-emerald-500"
             >
-              <option value="All">All Categories ({ALL_CATEGORIES.length})</option>
-              {ALL_CATEGORIES.map((cat) => (
+              <option value="All">All Categories ({catalogCategories.length})</option>
+              {(catalogCategories as ChannelCategory[]).map((cat) => (
                 <option key={cat} value={cat}>
                   {cat}
                 </option>
@@ -466,6 +442,7 @@ export const DiscoverChannels: React.FC = () => {
             >
               <option value="All">EPG: Any status</option>
               <option value="verified">EPG: Verified only</option>
+              <option value="potential">Potential mapping</option>
               <option value="has_epg">EPG: Verified + Partial</option>
               <option value="partial">EPG: Partial only</option>
               <option value="missing">EPG: Missing</option>
@@ -512,11 +489,16 @@ export const DiscoverChannels: React.FC = () => {
           <select
             aria-label="Filter by stream status"
             value={selectedStreamFilter}
-            onChange={(e) => setSelectedStreamFilter(e.target.value as 'All' | StreamStatus)}
+            onChange={(e) => setSelectedStreamFilter(e.target.value as 'All' | 'available' | StreamStatus)}
             className="px-2.5 py-1.5 text-xs rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038] text-neutral-700 dark:text-neutral-300"
           >
             <option value="All">Stream: Any status</option>
+            <option value="available">Has stream URL</option>
             <option value="verified">Stream verified</option>
+            <option value="reachable">Reachable, playback unverified</option>
+            <option value="timeout">Timeout</option>
+            <option value="unsupported">Unsupported format</option>
+            <option value="authentication_required">Authentication required</option>
             <option value="unavailable">Stream unavailable</option>
             <option value="not_tested">Not tested</option>
           </select>
@@ -552,7 +534,7 @@ export const DiscoverChannels: React.FC = () => {
             </button>
             {categorySelectOpen && (
               <div className="absolute right-0 mt-1.5 z-30 w-48 max-h-64 overflow-y-auto rounded-xl bg-white dark:bg-[#191D21] border border-neutral-200 dark:border-[#2D333B] shadow-xl p-1.5">
-                {ALL_CATEGORIES.map((cat) => {
+                {(catalogCategories as ChannelCategory[]).map((cat) => {
                   const count = channels.filter(
                     (c) =>
                       c.category === cat &&
@@ -604,7 +586,7 @@ export const DiscoverChannels: React.FC = () => {
           </label>
           <span className="text-neutral-300 dark:text-neutral-700">·</span>
           <span className="tabular-nums">
-            Showing {filteredChannels.length} of {channels.length} channels
+            {loading ? 'Loading catalog…' : loadError || `Page ${page + 1} · ${filteredChannels.length} feeds`}
           </span>
         </div>
 
@@ -631,6 +613,10 @@ export const DiscoverChannels: React.FC = () => {
       </div>
 
       {/* Empty State */}
+      <div className="flex justify-end gap-3 text-xs">
+        <button disabled={page === 0 || loading} onClick={() => setPage(page - 1)}>Previous</button>
+        <button disabled={!more || loading} onClick={() => setPage(page + 1)}>Next</button>
+      </div>
       {filteredChannels.length === 0 ? (
         <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
           <p className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
@@ -698,6 +684,7 @@ export const DiscoverChannels: React.FC = () => {
                         >
                           <ChannelLogo
                             logoText={ch.logoText}
+                          url={ch.logoUrl}
                             accent={ch.logoAccent}
                             bg={ch.logoBg}
                             size="sm"
@@ -871,6 +858,7 @@ export const DiscoverChannels: React.FC = () => {
                     >
                       <ChannelLogo
                         logoText={ch.logoText}
+                          url={ch.logoUrl}
                         accent={ch.logoAccent}
                         bg={ch.logoBg}
                         size="md"

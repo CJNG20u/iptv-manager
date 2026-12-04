@@ -1,0 +1,600 @@
+import base64
+import binascii
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import tempfile
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from threading import BoundedSemaphore
+from uuid import uuid4
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
+
+from . import engine, schedules
+from .jobs import enqueue, record_probe, selected_stream, update
+from .network import download
+from .playlist import ASSETS, import_m3u, render
+from .probe import probe
+from .store import channel, collect, database, get, initialize, put, timestamp
+
+API = "/api/v1"
+PROBE_SLOTS = BoundedSemaphore(4)
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
+
+
+@asynccontextmanager
+async def lifespan(_):
+    initialize()
+    yield
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def protect(request, call_next):
+    path = request.url.path
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "Cross-origin write rejected"}, 403)
+        length = request.headers.get("content-length", "")
+        if not length.isdecimal() or int(length) > 20 * 1024 * 1024:
+            return JSONResponse({"detail": "Request size exceeds the limit or is unknown"}, 413)
+    password = os.getenv("ADMIN_PASSWORD")
+    if password and (path.startswith(API) or path == "/"):
+        credentials = base64.b64encode(f"{os.getenv('ADMIN_USERNAME', 'admin')}:{password}".encode()).decode()
+        if not hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Basic {credentials}".encode()):
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="IPTV Manager"'})
+    return await call_next(request)
+
+
+@app.exception_handler(ValueError)
+async def invalid_value(request, exc):
+    return JSONResponse({"detail": "Invalid source or request data"}, status_code=400)
+
+
+def missing(message="Resource not found"):
+    raise HTTPException(404, message)
+
+
+def require(db, kind, key):
+    return get(db, kind, key) or missing()
+
+
+def channel_or_404(db, key):
+    return channel(db, key) or missing("Feed not found")
+
+
+def with_epg(db, ch, start):
+    feed = ch.get("sourceFeedId") or ch["id"]
+    choices = schedules.mappings(feed)
+    config = ch.get("epgOverride") or {}
+    schedule, provider, fetched = schedules.selected(db, ch, {}, "automatic", start, schedules.window(start, 3))
+    hours = round(sum((engine.xmltv_time(entry.attrib["stop"]) - slot).total_seconds()
+                      for slot, entry in schedule.items()) / 3600, 1)
+    mapping = next((row for site, row in choices if site == provider), None)
+    key = mapping.get("site_id") if mapping is not None else config.get("providerChannelId")
+    full_id = schedules.identity(provider, key, feed) if mapping is not None else config.get("selectedSuggestionId")
+    full_dates = len(engine.schedule_days(schedule, start)) == 3
+    status = "verified" if schedule else "not_tested" if choices else "missing"
+    return {**ch, "epgStatus": status, "potentialEpg": bool(choices), "xmltvChannelId": feed,
+            "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
+            "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
+            "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
+                                  providerName=provider, xmltvId=feed, timezone=ch["feed"]["timezone"],
+                                  timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"], coverageHours=hours,
+                                  matchConfidence=100 if mapping is not None else 0,
+                                  status="verified", lastFetchedAt=fetched)] if provider else []}
+
+
+@app.get(API + "/channels/{cid}")
+def feed_detail(cid: str):
+    start = engine.now()
+    with database() as db:
+        ch = channel_or_404(db, cid)
+        timeline, provider, _ = schedules.selected(db, ch, {}, "automatic", start, schedules.window(start, 3))
+        return {"channel": with_epg(db, ch, start), "programmes": [
+            schedules.programme(cid, timeline[slot], provider) for slot in sorted(timeline)]}
+
+
+@app.get("/healthz")
+def healthz():
+    with database() as db:
+        db.execute("SELECT id FROM jobs LIMIT 1").fetchone()
+    return {"status": "ok"}
+
+
+@app.get(API + "/state")
+def state():
+    start = engine.now()
+    with database() as db:
+        playlists = collect(db, "playlist")
+        channels = {}
+        programme_map = {}
+        for pl in playlists:
+            for item in pl["items"]:
+                cid = item["channelId"]
+                ch = channel(db, cid)
+                if not ch:
+                    continue
+                if cid not in channels:
+                    channels[cid] = with_epg(db, ch, start)
+                schedule, provider, _ = schedules.selected(db, ch, item, pl.get("epgMatchingMode", "automatic"),
+                                                           start, schedules.window(start, 3))
+                timeline = [schedules.programme(cid, schedule[slot], provider) for slot in sorted(schedule)]
+                programme_map[item["itemId"]] = timeline
+                programme_map.setdefault(cid, timeline)
+        jobs = [json.loads(row[0]) for row in db.execute("SELECT body FROM jobs ORDER BY created DESC LIMIT 150")]
+        for job in jobs:
+            job.pop("args", None)
+        logs = [dict(id=j["id"], timestamp=j.get("completedAt") or j["startedAt"],
+                     severity={"failed": "error", "completed": "success"}.get(j["status"], "info"),
+                     category={"stream_validation": "Streams", "epg_retrieval": "EPG",
+                               "deployment_refresh": "Deployment", "channel_discovery": "Discovery"}.get(j["type"], "System"),
+                     title=j["title"], message=j.get("summary") or j["detail"], relatedId=j["relatedId"])
+                for j in jobs]
+        return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
+                    settings={**(get(db, "settings", "user") or {}),
+                              "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
+                              "authUsername": os.getenv("ADMIN_USERNAME", "admin")}, jobs=jobs, logs=logs,
+                    programmesByChannel=programme_map, catalog=get(db, "settings", "catalog"))
+
+
+def catalog_query(db, countries="", q="", category="All", language="All", scope="All",
+                  stream_status="All", epg_status="All", resolution="All", page=0, limit=50):
+    clauses, values = ["1=1"], []
+    country_codes = countries.split(",")[:250] if countries else []
+    if country_codes:
+        clauses.append("c.country IN (" + ",".join("?" for _ in country_codes) + ")")
+        values.extend(country_codes)
+    if q:
+        clauses.append("instr(lower(c.name || ' ' || c.id), lower(?))>0")
+        values.append(q[:200])
+    for key, value in (("resolution", resolution),
+                       ("scope", scope), ("streamStatus", "All" if stream_status == "available" else stream_status)):
+        if value != "All":
+            clauses.append(f"json_extract(COALESCE(d.body,c.body), '$.{key}')=?")
+            values.append(value)
+    if category != "All":
+        clauses.append("(json_extract(c.body,'$.category')=? OR EXISTS (SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
+        values.extend([category, category])
+    if stream_status == "available":
+        clauses.append("json_array_length(json_extract(COALESCE(d.body,c.body),'$.streams'))>0")
+    if language != "All":
+        clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
+        values.append(language)
+    where = " AND ".join(clauses)
+    query = ("SELECT COALESCE(d.body,c.body) FROM catalog c "
+             "LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id WHERE " + where +
+             " ORDER BY c.name,c.id")
+    start = engine.now()
+    if epg_status == "All":
+        rows = db.execute(query + " LIMIT ? OFFSET ?", (*values, limit+1, page*limit))
+        matches = [with_epg(db, json.loads(row[0]), start) for row in rows]
+    else:
+        matches = []
+        skipped = 0
+        for row in db.execute(query, values):
+            ch = with_epg(db, json.loads(row[0]), start)
+            allowed = ch.get("potentialEpg") if epg_status == "potential" else ch["epgStatus"] == (
+                "verified" if epg_status == "has_epg" else epg_status)
+            if allowed:
+                if skipped < page * limit:
+                    skipped += 1
+                    continue
+                matches.append(ch)
+                if len(matches) > limit:
+                    break
+    return {"channels": matches[:limit], "more": len(matches) > limit}
+
+
+@app.get(API + "/catalog")
+def discover(countries: str = "", q: str = "", category: str = "All", language: str = "All",
+             scope: str = "All", stream_status: str = "All", epg_status: str = "All",
+             resolution: str = "All", page: int = 0):
+    with database() as db:
+        return catalog_query(db, countries, q, category, language, scope, stream_status, epg_status,
+                             resolution, max(0, min(page, 2000)))
+
+
+@app.get(API + "/backup")
+def backup():
+    descriptor, filename = tempfile.mkstemp(suffix=".sqlite3")
+    os.close(descriptor)
+    target = Path(filename)
+    try:
+        with database() as source:
+            copy = sqlite3.connect(target)
+            try:
+                source.backup(copy)
+            finally:
+                copy.close()
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    return FileResponse(target, media_type="application/vnd.sqlite3", filename="iptv-manager.sqlite3",
+                        headers={"Cache-Control": "no-store"}, background=BackgroundTask(target.unlink))
+
+
+@app.put(API + "/settings")
+def settings(value: dict):
+    with database() as db:
+        if "streamValidationTimeoutSec" in value and (
+                type(value["streamValidationTimeoutSec"]) is not int or not 2 <= value["streamValidationTimeoutSec"] <= 30):
+            raise HTTPException(422, "Invalid stream timeout")
+        if "concurrentValidationLimit" in value and (
+                type(value["concurrentValidationLimit"]) is not int or not 1 <= value["concurrentValidationLimit"] <= 4):
+            raise HTTPException(422, "Use a probe concurrency of 1 to 4")
+        put(db, "settings", value, "user")
+    return value
+
+
+@app.put(API + "/playlists/{pid}")
+def save_playlist(pid: str, value: dict):
+    if pid != value.get("id") or not isinstance(value.get("name"), str) or not value["name"].strip():
+        raise HTTPException(422, "A playlist must have an ID and name")
+    items = value.get("items")
+    if not isinstance(items, list) or len(items) > 10000 or any(not isinstance(i, dict) for i in items):
+        raise HTTPException(422, "Invalid playlist items")
+    if any(not isinstance(item.get("itemId"), str) or not isinstance(item.get("channelId"), str) for item in items):
+        raise HTTPException(422, "Each playlist item requires its own ID and feed ID")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = get(db, "playlist", pid)
+        if existing and value.get("baseUpdatedAt") != existing["updatedAt"]:
+            raise HTTPException(409, "Playlist changed on another device. Reload and retry.")
+        value.pop("baseUpdatedAt", None)
+        previous_items = {i["itemId"]: i for i in existing["items"]} if existing else {}
+        published_ids = {i.get("publishedId") for i in previous_items.values()}
+        used_item_ids = set()
+        for index, item in enumerate(items):
+            if item["itemId"] in used_item_ids:
+                raise HTTPException(422, "Duplicate playlist item ID")
+            used_item_ids.add(item["itemId"])
+            ch = channel_or_404(db, item["channelId"])
+            old_item = previous_items.get(item["itemId"], {})
+            published = old_item.get("publishedId")
+            if not published:
+                feed = ch.get("sourceFeedId") or ch["id"]
+                published = feed if feed not in published_ids else f"{feed}~{uuid4().hex}"
+            item.update(publishedId=published, order=index)
+            published_ids.add(published)
+        value.update(updatedAt=timestamp(), provenance="verified_backend")
+        put(db, "playlist", value)
+        for dep in collect(db, "deployment"):
+            if dep["playlistId"] == pid:
+                enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
+    return value
+
+
+@app.delete(API + "/playlists/{pid}")
+def remove_playlist(pid: str):
+    with database() as db:
+        for dep in collect(db, "deployment"):
+            if dep["playlistId"] == pid:
+                delete_deployment(db, dep["id"])
+        db.execute("DELETE FROM documents WHERE kind='playlist' AND id=?", (pid,))
+    return {}
+
+
+@app.post(API + "/import")
+def import_playlist(value: dict):
+    try:
+        starter = value.get("starter") is True
+        data = (ASSETS.joinpath("XLab-USA-Mexico-Tampa.m3u").read_bytes() if starter else
+                download(value["url"]) if value.get("url") else value.get("text", "").encode())
+        with database() as db:
+            return import_m3u(db, "XLab USA & Mexico" if starter else value.get("name", "Imported M3U"),
+                              data, starter=starter)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc) if type(exc) is ValueError else "Source download failed") from None
+
+
+@app.post(API + "/playlists/{pid}/custom-channel")
+def custom_channel(pid: str, value: dict):
+    name, url = value.get("name"), value.get("url")
+    if not isinstance(name, str) or not name.strip() or not isinstance(url, str):
+        raise HTTPException(422, "Provide a channel name and stream URL")
+    with database() as db:
+        pl = require(db, "playlist", pid)
+        imported = import_m3u(db, name, f"#EXTM3U\n#EXTINF:-1,{name.strip().replace(chr(10), ' ').replace(chr(13), ' ')}\n{url}".encode())
+        item = imported["items"][0]
+        item["order"] = len(pl["items"])
+        pl["items"].append(item)
+        pl["updatedAt"] = timestamp()
+        put(db, "playlist", pl)
+        db.execute("DELETE FROM documents WHERE kind='playlist' AND id=?", (imported["id"],))
+        for dep in collect(db, "deployment"):
+            if dep["playlistId"] == pid:
+                enqueue(db, "deployment_refresh", "Publish playlist changes", {"id": dep["id"]}, dep["id"])
+    return item
+
+
+@app.get(API + "/playlists/{pid}/preview")
+def preview(pid: str):
+    start = engine.now()
+    with database() as db:
+        pl = require(db, "playlist", pid)
+        entries = []
+        for item in sorted(pl["items"], key=lambda i: i["order"]):
+            if item.get("enabled") is False:
+                continue
+            ch = channel_or_404(db, item["channelId"])
+            source = selected_stream(ch, item)
+            if source is None:
+                raise HTTPException(422, "A playlist item lacks a selected stream")
+            guide, _, _ = schedules.selected(db, ch, item, pl.get("epgMatchingMode", "automatic"),
+                                              start, schedules.window(start, 3))
+            entries.append((item, ch, item.get("publishedId") or ch["id"], source, guide))
+    m3u, guide = render(entries, "", pl.get("m3uHeader"))
+    return {"m3u": m3u, "xmltv": schedules.unpack(guide).decode()}
+
+
+@app.post(API + "/epg/custom/{cid}")
+def custom_epg(cid: str, value: dict):
+    with database() as db:
+        ch = channel_or_404(db, cid)
+    feed = ch.get("sourceFeedId") or cid
+    url, key = value.get("url"), value.get("xmltvId")
+    payload = None
+    if not isinstance(key, str) or not key or len(key) > 500:
+        raise HTTPException(422, "Provide the exact XMLTV channel ID")
+    if value.get("file"):
+        try:
+            payload = base64.b64decode(value["file"], validate=True)
+        except (ValueError, binascii.Error):
+            raise HTTPException(422, "Invalid XMLTV upload") from None
+        url = "upload:" + schedules.identity("upload", key, feed, base64.b64encode(payload[:64]).decode() + uuid4().hex)
+    elif not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        raise HTTPException(422, "Provide an HTTP or HTTPS XMLTV URL")
+    start = engine.now()
+    try:
+        found = schedules.retrieve_custom(url, feed, key, start, 7, payload)
+    except Exception as exc:
+        raise HTTPException(422, f"XMLTV source could not be read ({type(exc).__name__})") from None
+    if not found:
+        raise HTTPException(422, "No usable programmes found for the exact XMLTV ID")
+    with database() as db:
+        guide, fetched = schedules.cached(db, "custom", feed, key, start, schedules.window(start, 7), url)
+    programmes = [schedules.programme(cid, guide[slot], "Custom XMLTV") for slot in sorted(guide)]
+    return dict(suggestionId=schedules.identity("custom", key, feed, url), providerId="custom",
+                providerName=value.get("name") or "Custom XMLTV", providerChannelName=key, exactXmltvId=key,
+                providerChannelId=key, countryCode=ch["countryCode"], countryName=ch["countryName"],
+                countryFlag=ch["countryFlag"], language=ch["language"], regionalFeed=ch["feed"]["regionLabel"],
+                timezone=ch["feed"]["timezone"], timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"],
+                identityConfidence=0, scheduleAvailable=True, scheduleCoverageHours=round(sum(
+                    p["durationMin"] for p in programmes)/60, 1),
+                availableScheduleDates=[(start+timedelta(days=d)).date().isoformat()
+                                        for d in sorted(engine.schedule_days(guide, start, days=7))],
+                currentProgramme=next((p for p in programmes if p["startTime"] <= start.isoformat() < p["endTime"]), None),
+                upcomingProgramme=next((p for p in programmes if p["startTime"] > start.isoformat()), None),
+                lastSuccessfulRetrieval=fetched, matchStatus="possible_match", isCustom=True,
+                matchReason="Schedule verified. Review the station and regional feed before applying.",
+                rankScore=50, customXmltvUrl=url, provenance="verified_backend", programmes=programmes[:50])
+
+
+@app.put(API + "/channels/{cid}")
+def save_channel(cid: str, value: dict):
+    with database() as db:
+        ch = channel_or_404(db, cid)
+        allowed = {"selectedStreamId", "epgOverride"}
+        if "selectedStreamId" in value:
+            source = next((s for s in ch["streams"] if s["id"] == value["selectedStreamId"]), None)
+            if not source:
+                raise HTTPException(422, "Unknown stream")
+            ch["streamStatus"] = source["status"]
+        ch.update({k: v for k, v in value.items() if k in allowed})
+        put(db, "channel", ch)
+    return ch
+
+
+@app.post(API + "/channels/{cid}/streams/{sid}/probe")
+def stream_probe(cid: str, sid: str):
+    with database() as db:
+        ch = channel_or_404(db, cid)
+    source = next((source for source in ch["streams"] if source["id"] == sid), None)
+    if not source:
+        missing("Stream not found")
+    with database() as db:
+        prefs = get(db, "settings", "user") or {}
+    if not PROBE_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, "Stream check capacity reached. Retry shortly.")
+    try:
+        result = probe(source, timeout=max(2, min(int(prefs.get("streamValidationTimeoutSec", 8)), 30)))
+    finally:
+        PROBE_SLOTS.release()
+    record_probe(cid, sid, result)
+    return {**result, "channelId": cid, "streamId": sid}
+
+
+@app.get(API + "/channels/{cid}/replacements")
+def replacements(cid: str):
+    with database() as db:
+        ch = channel_or_404(db, cid)
+        row = db.execute("SELECT body FROM catalog WHERE id=?", (ch.get("sourceFeedId") or cid,)).fetchone()
+        sources = json.loads(row[0])["streams"] if row else []
+        additions = [s for s in sources if s["id"] not in {x["id"] for x in ch["streams"]}]
+        ch["streams"] += additions
+        put(db, "channel", ch)
+    return additions
+
+
+@app.get(API + "/epg/match/{cid}")
+def match(cid: str, mode: str = "automatic", q: str = ""):
+    with database() as db:
+        ch = channel_or_404(db, cid)
+        start = engine.now()
+        results = schedules.candidates(db, ch, start)
+        feed = ch.get("sourceFeedId") or cid
+        for candidate in results:
+            guide, _ = schedules.cached(db, candidate["providerId"], feed, candidate["providerChannelId"],
+                                        start, schedules.window(start, 3))
+            candidate["programmes"] = [schedules.programme(cid, guide[slot], candidate["providerName"])
+                                        for slot in sorted(guide)[:50]]
+        if q:
+            results = [candidate for candidate in results if q.casefold() in " ".join(
+                str(candidate[key]) for key in ("providerName", "providerChannelName", "providerChannelId")).casefold()]
+        return {"channelId": cid, "mode": mode, "suggestions": results, "provenance": "verified_backend"}
+
+
+@app.post(API + "/jobs")
+def create_job(value: dict):
+    kind = value.get("type")
+    with database() as db:
+        ids = value.get("ids", [])
+        if kind == "channel_discovery":
+            result = catalog_query(db, countries=",".join(value.get("countries", [])),
+                                   category=value.get("category", "All"), epg_status="potential", limit=100)
+            ids = [ch["id"] for ch in result["channels"]]
+        if kind not in {"channel_discovery", "epg_retrieval", "smart_epg_matching", "stream_validation", "catalog_refresh"}:
+            raise HTTPException(422, "Unsupported job type")
+        if not isinstance(ids, list) or len(ids) > 500 or any(not isinstance(cid, str) for cid in ids):
+            raise HTTPException(422, "Job supports up to 500 feed IDs")
+        return enqueue(db, kind, value.get("title", "Refresh"), {"ids": list(dict.fromkeys(ids))})
+
+
+@app.delete(API + "/jobs/{jid}")
+def cancel_job(jid: str):
+    with database() as db:
+        row = db.execute("SELECT body FROM jobs WHERE id=? AND status IN ('queued','running')", (jid,)).fetchone()
+        if row:
+            update(db, json.loads(row[0]), status="cancelled", completedAt=timestamp())
+    return {}
+
+
+@app.post(API + "/playlists/{pid}/validate")
+def validate(pid: str):
+    with database() as db:
+        playlist = require(db, "playlist", pid)
+        items = [i for i in playlist["items"] if i.get("enabled") is not False]
+        start = engine.now()
+        covered = working = unavailable = 0
+        seen, duplicates = set(), set()
+        for item in items:
+            cid = item["channelId"]
+            ch = channel_or_404(db, cid)
+            source = selected_stream(ch, item)
+            guide, _, _ = schedules.selected(db, ch, item, playlist.get("epgMatchingMode", "automatic"),
+                                              start, schedules.window(start, 3))
+            covered += bool(guide)
+            working += bool(source and source["status"] == "verified")
+            unavailable += not source or source["status"] == "unavailable"
+            if cid in seen:
+                duplicates.add(cid)
+            seen.add(cid)
+    total = len(items)
+    with database() as db:
+        job = enqueue(db, "playlist_validation", "Validate playlist", {}, pid)
+        update(db, job, status="completed", totalItems=total, processedItems=total, progress=100,
+               completedAt=timestamp(), summary=f"{covered}/{total} feeds with schedules; {working}/{total} verified streams")
+    return dict(playlistId=pid, totalChannels=total, checkedAt=timestamp(), workingStreams=working,
+                unavailableStreams=unavailable, untestedStreams=total-working-unavailable,
+                verifiedEpgChannels=covered, partialEpgChannels=0, missingEpgChannels=total-covered,
+                epgCoveragePct=round(100*covered/max(1,total)), duplicateChannelIds=sorted(duplicates), warnings=[])
+
+
+@app.put(API + "/deployments/{did}")
+def save_deployment(did: str, value: dict):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        old = get(db, "deployment", did)
+        if old:
+            edits = {"name", "autoStreamUpdates", "autoEpgUpdates", "refreshIntervalHours",
+                     "epgDurationDays", "accessTokenEnabled", "status"}
+            dep = {**old, **{k:v for k,v in value.items() if k in edits}}
+        else:
+            require(db, "playlist", value.get("playlistId"))
+            slug = value.get("slug", "")
+            if not SLUG.fullmatch(slug) or any(d["slug"] == slug for d in collect(db, "deployment")):
+                raise HTTPException(409, "Choose a unique URL slug")
+            dep = {**value, "id": did, "accessToken": secrets.token_urlsafe(32), "createdAt": timestamp(),
+                   "provenance": "verified_backend", "status": "active", "versions": [], "currentVersion": 0,
+                   "channelCount": 0, "workingStreams": 0, "epgCoveragePct": 0, "lastRefreshedAt": "",
+                   "nextScheduledRefreshAt": (engine.now()+timedelta(hours=12)).isoformat()}
+        if dep.get("refreshIntervalHours") not in {6, 12, 24} or dep.get("epgDurationDays") not in {1, 3, 7}:
+            raise HTTPException(422, "Invalid deployment refresh interval or guide duration")
+        dep["updatedAt"] = timestamp()
+        put(db, "deployment", dep)
+        if value.get("rotateToken") is True and old:
+            dep["accessToken"] = secrets.token_urlsafe(32)
+            put(db, "deployment", dep)
+        if not old or set(value) - {"status", "rotateToken"}:
+            enqueue(db, "deployment_refresh", "Publish playlist", {"id": did}, did)
+    return dep
+
+
+@app.post(API + "/deployments/{did}/refresh")
+def refresh_deployment(did: str):
+    with database() as db:
+        require(db, "deployment", did)
+        return enqueue(db, "deployment_refresh", "Refresh playlist now", {"id": did}, did)
+
+
+@app.post(API + "/deployments/{did}/restore/{version}")
+def restore(did: str, version: int):
+    with database() as db:
+        dep = require(db, "deployment", did)
+        snapshot = next((v for v in dep["versions"] if v["versionNumber"] == version), None)
+        if not snapshot:
+            missing()
+        dep.update(currentVersion=version, channelCount=snapshot["channelCount"],
+                   workingStreams=snapshot["workingStreams"], epgCoveragePct=snapshot["epgCoveragePct"])
+        put(db, "deployment", dep)
+    return dep
+
+
+def delete_deployment(db, did):
+    db.execute("DELETE FROM releases WHERE deployment=?", (did,))
+    db.execute("DELETE FROM documents WHERE kind='deployment' AND id=?", (did,))
+
+
+@app.delete(API + "/deployments/{did}")
+def remove_deployment(did: str):
+    with database() as db:
+        delete_deployment(db, did)
+    return {}
+
+
+@app.api_route("/playlists/{slug}/{filename}", methods=["GET", "HEAD"], name="artifact")
+def artifact(slug: str, filename: str, request: Request, token: str = ""):
+    with database() as db:
+        dep = next((d for d in collect(db, "deployment") if d["slug"] == slug), None)
+        if not dep or (dep["accessTokenEnabled"] and not hmac.compare_digest(dep["accessToken"].encode(), token.encode())):
+            missing()
+        release = db.execute("SELECT * FROM releases WHERE deployment=? AND version=?",
+                             (dep["id"], dep["currentVersion"])).fetchone()
+        if not release:
+            raise HTTPException(503, "Playlist publication is pending")
+    headers = {"Cache-Control": "private, no-cache", "Referrer-Policy": "no-referrer"}
+    if filename == "playlist.m3u":
+        guide = str(request.url_for("artifact", slug=slug, filename="guide.xml"))
+        if dep["accessTokenEnabled"]:
+            guide += f"?token={dep['accessToken']}"
+        return Response(release["m3u"].replace("__DEPLOYMENT_GUIDE_URL__", guide, 2),
+                        media_type="audio/x-mpegurl", headers=headers)
+    if filename == "guide.xml":
+        return Response(schedules.unpack(release["guide"]), media_type="application/xml", headers=headers)
+    if filename == "guide.xml.gz":
+        return Response(release["guide"], media_type="application/gzip", headers=headers)
+    if filename == "health.json":
+        return JSONResponse({**json.loads(release["health"]), "status": dep["status"],
+                             "version": dep["currentVersion"]}, headers=headers)
+    missing()
+
+
+dist = Path(os.getenv("FRONTEND_DIR", "/app/dist"))
+if dist.is_dir():
+    app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+    @app.get("/")
+    def frontend():
+        return FileResponse(dist / "index.html")
