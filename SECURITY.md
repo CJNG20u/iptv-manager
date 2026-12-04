@@ -34,7 +34,9 @@ Please allow a reasonable disclosure window before publishing details.
   source credentials.
 - Do not publish the SQLite database, `.env`, Docker secrets or logs.
 - Run `npm audit --omit=dev` and review the pinned Python requirements before
-  releasing a deployment.
+  releasing a deployment. CI runs `npm audit` and `pip-audit` on every push.
+  The production-readiness dependency update moved FastAPI/Starlette/AnyIO to
+  versions with no known OSV advisories at the time of the branch.
 
 ## What the application protects
 

@@ -25,6 +25,8 @@
 - Trusted-proxy handling, reverse-proxy-compatible same-origin checks.
 - Per-client write rate limiting, security headers and stricter upload bounds.
 - Non-root Docker runtime with dropped capabilities and no-new-privileges.
+- Updated FastAPI, Starlette and AnyIO pins to versions without known OSV
+  advisories; CI audits Python and production npm dependencies.
 
 ### Reliability
 
