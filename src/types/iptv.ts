@@ -50,6 +50,7 @@ export const ALL_CATEGORIES: ChannelCategory[] = [
 
 export type StreamStatus = 'verified' | 'unavailable' | 'not_tested' | 'reachable' | 'timeout' | 'unsupported' | 'authentication_required';
 export type EpgStatus = 'verified' | 'potential' | 'partial' | 'missing' | 'not_tested';
+export type EpgClassification = 'verified' | 'partial' | 'missing' | 'expired';
 export type StreamResolution = '4K' | '1080p' | '720p' | '576i' | '480p' | 'Unknown';
 export type ChannelScope = 'national' | 'local' | 'unknown';
 
@@ -215,6 +216,7 @@ export interface Channel {
   resolution: StreamResolution;
   streamStatus: StreamStatus;
   epgStatus: EpgStatus;
+  epgClassification?: EpgClassification;
   epgVerificationReason?: string | null;
   selectedStreamId: string;
   streams: StreamSource[];
@@ -442,6 +444,7 @@ export interface PlaylistEpgCoverage {
   channelId: string;
   countryCode: string;
   status: 'verified' | 'potential' | 'missing';
+  classification?: EpgClassification;
   providerId?: string | null;
   providerName?: string | null;
   xmltvId?: string | null;

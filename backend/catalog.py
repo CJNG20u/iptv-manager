@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .network import download
-from .store import database, put, timestamp
+from .store import database, put, search_text, timestamp
 from . import cancellation, discovery
 
 BASE = "https://iptv-org.github.io/api/"
@@ -124,13 +124,16 @@ def refresh(cancelled=None):
                              logo=logos.get((cid, fid), logos.get((cid, None))), primary=feed["is_main"])
         value["categories"] = [categories[c] for c in item["categories"] if c in categories]
         rows.append((value["id"], code, value["name"], ",".join(feed_codes),
-                      int(not feed_codes), int(value["id"] in mapped), json.dumps(value)))
+                      int(not feed_codes), int(value["id"] in mapped), json.dumps(value),
+                      search_text(value["name"], value["id"]), value["category"],
+                      value["language"], value["scope"], value["resolution"]))
     cancellation.check(cancelled)
     with database() as db:
         db.execute("DELETE FROM catalog")
         db.executemany("INSERT INTO catalog "
-                       "(id,country,name,feed_countries,feed_international,epg_mapped,body) "
-                       "VALUES (?,?,?,?,?,?,?)", rows)
+                       "(id,country,name,feed_countries,feed_international,epg_mapped,body,"
+                       "search_name,category,language,scope,resolution) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         put(db, "settings", {"refreshed": timestamp(), "countries": data["countries"],
                             "categories": data["categories"], "languages": data["languages"],
                             "regions": data["regions"], "schemaVersion": 4}, "catalog")
