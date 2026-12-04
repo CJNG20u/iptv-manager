@@ -377,11 +377,13 @@ def save_playlist(pid: str, value: dict):
         if value.get("baseUpdatedAt") != (existing["updatedAt"] if existing else None):
             raise HTTPException(409, "Playlist changed on another device. Reload and retry.")
         value.pop("baseUpdatedAt", None)
-        persist_playlist(db, value, existing)
+        organization_only = value.pop("organizationOnly", False) is True
+        persist_playlist(db, value, existing, refresh_epg=not organization_only)
     return value
 
 
-def persist_playlist(db, playlist, existing, *, verified_items=None, publication_jobs=None):
+def persist_playlist(db, playlist, existing, *, verified_items=None, publication_jobs=None,
+                     refresh_epg=True):
     try:
         validate_organization(playlist)
     except ValueError as error:
@@ -413,6 +415,8 @@ def persist_playlist(db, playlist, existing, *, verified_items=None, publication
         args = {"id": dep["id"]}
         if verified_items is not None:
             args.update(requiredEpgItems=verified_items, preserveGuide=True)
+        if not refresh_epg:
+            args.update(preserveSchedules=True, preserveGuide=True)
         job = enqueue(db, "deployment_refresh", "Publish playlist changes", args, dep["id"])
         if publication_jobs is not None:
             publication_jobs.append(job)
@@ -626,7 +630,8 @@ def preview(pid: str):
                                               start, schedules.window(start, 3))
             entries.append((item, ch, item.get("publishedId") or ch["id"], source, guide))
         countries = catalog_country_names(db)
-    m3u, guide = render(entries, "", pl.get("m3uHeader"), pl.get("folders", []), countries)
+    m3u, guide = render(entries, "", pl.get("m3uHeader"), pl.get("folders", []), countries,
+                        pl.get("organizationMode"))
     return {"m3u": m3u, "xmltv": schedules.unpack(guide).decode()}
 
 

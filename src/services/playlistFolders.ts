@@ -1,6 +1,16 @@
-import type { Channel, CountryInfo, Playlist, PlaylistAssignment, PlaylistFolder, PlaylistItem } from '../types/iptv';
+import type {
+  Channel, CountryInfo, Playlist, PlaylistAssignment, PlaylistFolder, PlaylistItem,
+  PlaylistOrganizationMode,
+} from '../types/iptv';
 
 export const DEFAULT_ASSIGNMENT: PlaylistAssignment = { organization: 'country_category' };
+export const AUTO_PLAYLIST_MODES: PlaylistOrganizationMode[] = [
+  'country', 'category', 'country_category_hierarchy',
+];
+
+export function isAutomaticOrganization(mode?: PlaylistOrganizationMode) {
+  return Boolean(mode && AUTO_PLAYLIST_MODES.includes(mode));
+}
 
 export function feedCountry(channel: Channel | undefined, countries: CountryInfo[]) {
   const feed = channel?.feed;
@@ -31,11 +41,17 @@ export type PlaylistRow =
   | { kind: 'group'; group: Group; depth: number }
   | { kind: 'item'; item: PlaylistItem; group: Group; index: number };
 
-function groupPath(item: PlaylistItem, channel: Channel | undefined, countries: CountryInfo[]) {
+function groupPath(item: PlaylistItem, channel: Channel | undefined, countries: CountryInfo[],
+                    mode?: PlaylistOrganizationMode) {
   const category = channel?.category || 'General';
   const country = feedCountry(channel, countries);
   const categoryPart = { key: `category:${category}`, label: category };
   const countryPart = { key: `country:${country.code}`, label: country.name };
+  if (mode && isAutomaticOrganization(mode)) {
+    if (mode === 'country') return [countryPart];
+    if (mode === 'category') return [categoryPart];
+    return [countryPart, categoryPart];
+  }
   switch (item.organization) {
     case 'country_category': return [countryPart, categoryPart];
     case 'country': return [countryPart];
@@ -46,28 +62,49 @@ function groupPath(item: PlaylistItem, channel: Channel | undefined, countries: 
   }
 }
 
+function channelSortName(item: PlaylistItem, channelMap: Record<string, Channel>) {
+  const channel = channelMap[item.channelId];
+  return (item.customName || channel?.name || item.channelId).toLocaleLowerCase();
+}
+
+function sortAutomaticGroups(root: Group, channelMap: Record<string, Channel>) {
+  root.children.sort((a, b) => a.label.localeCompare(b.label));
+  for (const group of root.children) {
+    group.items.sort((a, b) => channelSortName(a, channelMap).localeCompare(channelSortName(b, channelMap))
+      || a.channelId.localeCompare(b.channelId));
+    sortAutomaticGroups(group, channelMap);
+  }
+}
+
 export function playlistRows(playlist: Playlist, channelMap: Record<string, Channel>, countries: CountryInfo[],
                              collapsed: Set<string>, visible?: Set<string>): PlaylistRow[] {
   const root: Group = { key: '', label: '', items: [], children: [] };
   const folders = playlist.folders ?? [];
-  const customGroups = new Map(folders.map(folder => [folder.id, {
-    key: `folder:${folder.id}`, label: folder.name, folder, items: [], children: [],
-  } as Group]));
-  for (const folder of folders) {
-    const group = customGroups.get(folder.id)!;
-    const parent = folder.parentId ? customGroups.get(folder.parentId) : root;
-    (parent ?? root).children.push(group);
+  const automatic = isAutomaticOrganization(playlist.organizationMode);
+  const customGroups = new Map<string, Group>();
+  if (!automatic) {
+    for (const folder of folders) {
+      customGroups.set(folder.id, {
+        key: `folder:${folder.id}`, label: folder.name, folder, items: [], children: [],
+      } as Group);
+    }
+    for (const folder of folders) {
+      const group = customGroups.get(folder.id)!;
+      const parent = folder.parentId ? customGroups.get(folder.parentId) : root;
+      (parent ?? root).children.push(group);
+    }
   }
   const autoGroups = new Map<string, Group>();
   for (const item of [...playlist.items].sort((a, b) => a.order - b.order)) {
     if (visible && !visible.has(item.itemId)) continue;
-    const custom = item.organization === 'folder' && item.folderId ? customGroups.get(item.folderId) : undefined;
+    const custom = !automatic && item.organization === 'folder' && item.folderId
+      ? customGroups.get(item.folderId) : undefined;
     if (custom) {
       custom.items.push(item);
       continue;
     }
     let parent = root;
-    for (const part of groupPath(item, channelMap[item.channelId], countries)) {
+    for (const part of groupPath(item, channelMap[item.channelId], countries, playlist.organizationMode)) {
       const key = JSON.stringify([parent.key, part.key]);
       let group = autoGroups.get(key);
       if (!group) {
@@ -79,6 +116,7 @@ export function playlistRows(playlist: Playlist, channelMap: Record<string, Chan
     }
     parent.items.push(item);
   }
+  if (automatic) sortAutomaticGroups(root, channelMap);
 
   const rows: PlaylistRow[] = [];
   const stack = [...root.children].reverse().map(group => ({ group, depth: 0 }));
@@ -90,6 +128,29 @@ export function playlistRows(playlist: Playlist, channelMap: Record<string, Chan
     for (const child of [...group.children].reverse()) stack.push({ group: child, depth: depth + 1 });
   }
   return rows;
+}
+
+function groupItemCount(group: Group): number {
+  return group.items.length + group.children.reduce((total, child) => total + groupItemCount(child), 0);
+}
+
+export interface OrganizationPreviewRow {
+  key: string;
+  label: string;
+  depth: number;
+  count: number;
+}
+
+export function organizationPreviewRows(
+  playlist: Playlist, channelMap: Record<string, Channel>, countries: CountryInfo[],
+): { total: number; rows: OrganizationPreviewRow[] } {
+  const rows = playlistRows(playlist, channelMap, countries, new Set());
+  return {
+    total: playlist.items.length,
+    rows: rows.filter((row): row is Extract<PlaylistRow, { kind: 'group' }> => row.kind === 'group')
+      .map(row => ({ key: row.group.key, label: row.group.label, depth: row.depth,
+        count: groupItemCount(row.group) })),
+  };
 }
 
 export function removeFolder(playlist: Playlist, id: string): Playlist {

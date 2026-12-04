@@ -881,6 +881,82 @@ class ApiTests(unittest.TestCase):
             db.execute("DELETE FROM schedules WHERE id=?",
                        (schedules.identity("provider", f"key-{feed}", feed),))
 
+    def test_hierarchical_organization_is_dynamic_sorted_and_publish_safe(self):
+        def organization_channel(feed, name, country, category):
+            channel = catalog_channel(feed, name, country, country)
+            channel["category"] = category
+            self.add_catalog(channel)
+            return channel
+
+        feeds = [
+            organization_channel("USNews.us@SD", "Zeta News", "US", "News"),
+            organization_channel("USAlpha.us@SD", "Alpha News", "US", "News"),
+            organization_channel("USKids.us@SD", "Kids One", "US", "Kids"),
+            organization_channel("MXNews.mx@SD", "Noticias Mexico", "MX", "News"),
+            organization_channel("ARComedy.ar@SD", "Comedia Argentina", "AR", "Comedy"),
+        ]
+        with store.database() as db:
+            store.put(db, "settings", {"countries": [
+                {"code": "US", "name": "United States"}, {"code": "MX", "name": "Mexico"},
+                {"code": "AR", "name": "Argentina"},
+            ]}, "catalog")
+        # Imports deliberately arrive in a non-alphabetical order.
+        text = "#EXTM3U\n" + "".join(
+            f'#EXTINF:-1 tvg-id="{feed["id"]}" tvg-logo="https://logo.example/{feed["id"]}.png",'
+            f'{feed["name"]}\nhttps://example.org/{feed["id"]}\n'
+            for feed in reversed(feeds))
+        playlist = self.client.post("/api/v1/import", json={"name": "Organized", "text": text}).json()
+        original_published = [item["publishedId"] for item in playlist["items"]]
+        dep = self.client.put("/api/v1/deployments/organized", json={
+            "playlistId": playlist["id"], "name": "Organized", "slug": "organized",
+            "autoStreamUpdates": False, "autoEpgUpdates": True,
+            "refreshIntervalHours": 12, "epgDurationDays": 3, "accessTokenEnabled": True,
+        }).json()
+        with patch("backend.jobs.refresh_schedules", return_value=[]):
+            self.run_last_job()
+        token = {"token": dep["accessToken"]}
+        before_m3u = self.client.get("/playlists/organized/playlist.m3u", params=token).text
+        before_ids = re.findall(r'tvg-id="([^"]+)"', before_m3u)
+        before_urls = re.findall(r'https://example\.org/[^"\s]+', before_m3u)
+        before_logos = re.findall(r'tvg-logo="([^"]+)"', before_m3u)
+
+        reorganized = self.client.put(f"/api/v1/playlists/{playlist['id']}", json={
+            **playlist, "organizationMode": "country_category_hierarchy",
+            "baseUpdatedAt": playlist["updatedAt"], "organizationOnly": True,
+        })
+        self.assertEqual(reorganized.status_code, 200)
+        with store.database() as db:
+            queued = json.loads(db.execute(
+                "SELECT body FROM jobs ORDER BY created DESC LIMIT 1").fetchone()[0])
+        self.assertTrue(queued["args"]["preserveSchedules"])
+        self.assertTrue(queued["args"]["preserveGuide"])
+        with patch("backend.jobs.refresh_schedules", side_effect=AssertionError("reorganization refreshed EPG")):
+            self.run_last_job()
+
+        m3u = self.client.get("/playlists/organized/playlist.m3u", params=token).text
+        self.assertEqual(self.client.get("/playlists/organized/playlist.m3u", params=token).status_code, 200)
+        self.assertEqual(m3u.count("#EXTINF"), len(feeds))
+        self.assertEqual(sorted(re.findall(r'tvg-id="([^"]+)"', m3u)), sorted(before_ids))
+        self.assertEqual(sorted(re.findall(r'https://example\.org/[^"\s]+', m3u)), sorted(before_urls))
+        self.assertEqual(len(re.findall(r'https://example\.org/[^"\s]+', m3u)), len(feeds))
+        self.assertEqual(sorted(re.findall(r'tvg-logo="([^"]+)"', m3u)), sorted(before_logos))
+        groups = re.findall(r'group-title="([^"]+)"', m3u)
+        self.assertEqual(groups, [
+            "Argentina / Comedy", "Mexico / News", "United States / Kids", "United States / News",
+            "United States / News",
+        ])
+        self.assertNotIn("Sports", m3u)
+        self.assertLess(m3u.index("Alpha News"), m3u.index("Zeta News"))
+        with store.database() as db:
+            saved_playlist = store.get(db, "playlist", playlist["id"])
+            saved_dep = store.get(db, "deployment", dep["id"])
+        self.assertEqual([item["publishedId"] for item in saved_playlist["items"]], original_published)
+        self.assertEqual(saved_playlist["organizationMode"], "country_category_hierarchy")
+        self.assertEqual(saved_dep["slug"], "organized")
+        self.assertEqual(saved_dep["accessToken"], dep["accessToken"])
+        self.assertGreater(saved_dep["currentVersion"], 1)
+        self.assertIn('tvg-id="USNews.us@SD"', before_m3u)
+
     def test_workspace_epg_modal_matches_dashboard_and_all_countries(self):
         for feed, country in (("US1.us@SD", "US"), ("MX1.mx@SD", "MX"), ("CA1.ca@SD", "CA")):
             self.workspace_channel(feed, country=country)

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Channel, Playlist } from '../src/types/iptv.ts';
-import { assignmentForPlaylist, movePlaylistItems, organizeByCountry, playlistRows, removeFolder,
-  reorderFolder } from '../src/services/playlistFolders.ts';
+import { assignmentForPlaylist, movePlaylistItems, organizationPreviewRows, organizeByCountry, playlistRows,
+  removeFolder, reorderFolder } from '../src/services/playlistFolders.ts';
 import { buildDeploymentUrls } from '../src/services/deploymentUrls.ts';
 
 const items = [
@@ -27,6 +27,50 @@ test('country organization uses feed metadata and preserves existing custom grou
   assert.ok(rows.some(row => row.kind === 'group' && row.depth === 0 && row.group.label === 'Canada'));
   assert.ok(rows.some(row => row.kind === 'group' && row.depth === 1 && row.group.label === 'Movies'));
   assert.ok(rows.some(row => row.kind === 'group' && row.group.label === 'Original favorites'));
+});
+
+test('hierarchical country/category mode is dynamic, sorted and includes every country', () => {
+  const channels: Record<string, Channel> = {
+    usAlpha: { id: 'usAlpha', name: 'Alpha News', category: 'News', countryCode: 'US',
+      feed: { countryCode: 'US', countryName: 'United States' } } as Channel,
+    usBeta: { id: 'usBeta', name: 'Beta Kids', category: 'Kids', countryCode: 'US',
+      feed: { countryCode: 'US', countryName: 'United States' } } as Channel,
+    mxNews: { id: 'mxNews', name: 'Azteca News', category: 'News', countryCode: 'MX',
+      feed: { countryCode: 'MX', countryName: 'Mexico' } } as Channel,
+    arComedy: { id: 'arComedy', name: 'Argentina Comedy', category: 'Comedy', countryCode: 'AR',
+      feed: { countryCode: 'AR', countryName: 'Argentina' } } as Channel,
+  };
+  const hierarchical = {
+    ...playlist,
+    folders: [],
+    organizationMode: 'country_category_hierarchy',
+    items: [
+      { itemId: 'usBeta', channelId: 'usBeta', order: 0 },
+      { itemId: 'mxNews', channelId: 'mxNews', order: 1 },
+      { itemId: 'usAlpha', channelId: 'usAlpha', order: 2 },
+      { itemId: 'arComedy', channelId: 'arComedy', order: 3 },
+    ],
+  } as Playlist;
+  const rows = playlistRows(hierarchical, channels, [], new Set());
+  const groups = rows.filter(row => row.kind === 'group').map(row => `${row.depth}:${row.group.label}`);
+  assert.deepEqual(groups, [
+    '0:Argentina', '1:Comedy', '0:Mexico', '1:News', '0:United States', '1:Kids', '1:News',
+  ]);
+  const usNews = rows.filter(row => row.kind === 'item' && row.group.label === 'News')
+    .map(row => row.kind === 'item' ? row.item.channelId : '');
+  assert.deepEqual(usNews, ['mxNews', 'usAlpha']);
+  const preview = organizationPreviewRows(hierarchical, channels, []);
+  assert.equal(preview.total, 4);
+  assert.deepEqual(preview.rows.filter(row => row.depth === 0).map(row => [row.label, row.count]), [
+    ['Argentina', 1], ['Mexico', 1], ['United States', 2],
+  ]);
+
+  const byCountry = playlistRows({ ...hierarchical, organizationMode: 'country' }, channels, [], new Set());
+  assert.deepEqual(byCountry.filter(row => row.kind === 'group').map(row => row.group.label),
+    ['Argentina', 'Mexico', 'United States']);
+  const byCategory = playlistRows({ ...hierarchical, organizationMode: 'category' }, channels, [], new Set());
+  assert.deepEqual(byCategory.filter(row => row.kind === 'group').map(row => row.group.label),
+    ['Comedy', 'Kids', 'News']);
 });
 
 test('bulk moves keep item identity and folder deletion moves all descendants safely', () => {

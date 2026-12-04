@@ -37,10 +37,12 @@ import {
   StreamStatusIndicator,
   formatRelativeTime,
 } from '../components/ChannelVisuals';
-import { PlaylistOrganizationSelect } from '../components/PlaylistOrganizationSelect';
+import {
+  PlaylistModeSelect, PlaylistOrganizationSelect, PLAYLIST_ORGANIZATION_LABELS,
+} from '../components/PlaylistOrganizationSelect';
 import { usePreference } from '../services/preferences';
-import { DEFAULT_ASSIGNMENT, feedCountry, movePlaylistItems, organizeByCountry, playlistRows,
-  removeFolder, reorderFolder } from '../services/playlistFolders';
+import { DEFAULT_ASSIGNMENT, feedCountry, movePlaylistItems, organizationPreviewRows,
+  playlistRows, removeFolder, reorderFolder } from '../services/playlistFolders';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useApp } from '../context/AppContext';
 import { apiClient, request } from '../services/apiClient';
@@ -50,9 +52,54 @@ import {
   triggerFileDownload,
 } from '../services/playlistSerializer';
 import { resolvePlaylistItemEpgConfig } from '../services/smartEpgMatcher';
-import { EpgMatchingMode, Playlist, PlaylistAssignment, PlaylistFolder, PlaylistItem } from '../types/iptv';
+import {
+  Channel, CountryInfo, EpgMatchingMode, Playlist, PlaylistAssignment, PlaylistFolder, PlaylistItem,
+  PlaylistOrganizationMode,
+} from '../types/iptv';
 
 const ACCENT_SWATCHES = ['#10B981', '#3B82F6', '#F59E0B', '#EC4899', '#8B5CF6', '#14B8A6', '#EF4444'];
+
+const OrganizationPreview: React.FC<{
+  playlist: Playlist;
+  channelMap: Record<string, Channel>;
+  countries: CountryInfo[];
+}> = ({ playlist, channelMap, countries }) => {
+  const preview = useMemo(
+    () => organizationPreviewRows(playlist, channelMap, countries),
+    [playlist, channelMap, countries],
+  );
+  const withVirtualAll = useMemo(() => preview.rows.flatMap(row => {
+    if (playlist.organizationMode !== 'country_category_hierarchy' || row.depth !== 0) return [row];
+    return [row, { ...row, key: `${row.key}:all`, label: `All ${row.label} Channels`, depth: 1 }];
+  }), [preview.rows, playlist.organizationMode]);
+  const shown = withVirtualAll.slice(0, 14);
+  return (
+    <div className="rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-neutral-50 dark:bg-[#111315] p-3 text-xs">
+      <p className="flex items-center justify-between font-medium text-neutral-800 dark:text-neutral-200">
+        <span>All Channels</span>
+        <span className="font-mono tabular-nums">{preview.total}</span>
+      </p>
+      <div className="mt-2 space-y-1 text-neutral-600 dark:text-neutral-400">
+        {shown.map(row => (
+          <p key={row.key} className="flex items-center justify-between gap-2 font-mono tabular-nums"
+            style={{ paddingLeft: `${row.depth * 12}px` }}>
+            <span className="truncate">{row.label}</span>
+            <span>{row.count}</span>
+          </p>
+        ))}
+        {preview.rows.length === 0 && <p>No channels yet. The selected structure will apply as channels are added.</p>}
+        {withVirtualAll.length > shown.length && (
+          <p className="pt-1 text-neutral-500">+{withVirtualAll.length - shown.length} more groups</p>
+        )}
+      </div>
+      <p className="mt-2 border-t border-neutral-200 dark:border-[#2D333B] pt-2 text-[11px] leading-relaxed text-neutral-500">
+        Group titles are exported as flat M3U strings. Players that support hierarchy can split the country/category
+        path into nested folders; “All Channels” and country “All” folders are virtual views and are never duplicated
+        into the M3U.
+      </p>
+    </div>
+  );
+};
 
 export const Playlists: React.FC = () => {
   const {
@@ -99,6 +146,7 @@ export const Playlists: React.FC = () => {
   const [formDesc, setFormDesc] = useState('');
   const [formSlug, setFormSlug] = useState('');
   const [formAccent, setFormAccent] = useState(ACCENT_SWATCHES[0]);
+  const [formOrganization, setFormOrganization] = useState<PlaylistOrganizationMode>('country_category_hierarchy');
 
   // Import M3U state
   const [m3uRaw, setM3uRaw] = useState('');
@@ -134,7 +182,11 @@ export const Playlists: React.FC = () => {
   const [bulkGroupInput, setBulkGroupInput] = useState('');
   const [bulkGroupOpen, setBulkGroupOpen] = useState(false);
   const [editMetaOpen, setEditMetaOpen] = useState(false);
-  const [metaDraft, setMetaDraft] = useState({ name: '', description: '', slug: '', coverAccent: '#10B981' });
+  const [metaDraft, setMetaDraft] = useState<{
+    name: string; description: string; slug: string; coverAccent: string;
+    organizationMode: PlaylistOrganizationMode;
+  }>({ name: '', description: '', slug: '', coverAccent: '#10B981',
+       organizationMode: 'country_category_hierarchy' });
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const [previewTab, setPreviewTab] = useState<'m3u' | 'xmltv'>('m3u');
   const [addChannelDrawerOpen, setAddChannelDrawerOpen] = useState(false);
@@ -164,6 +216,7 @@ export const Playlists: React.FC = () => {
       slug: formSlug || formName,
       coverAccent: formAccent,
       channelIds: [],
+      organizationMode: formOrganization,
     });
     setCreating(false);
     if (!pl) return;
@@ -542,6 +595,7 @@ export const Playlists: React.FC = () => {
                     description: activePlaylist.description,
                     slug: activePlaylist.slug,
                     coverAccent: activePlaylist.coverAccent,
+                    organizationMode: activePlaylist.organizationMode ?? 'custom',
                   });
                   setEditMetaOpen(true);
                 }}
@@ -558,6 +612,8 @@ export const Playlists: React.FC = () => {
               <span>/{activePlaylist.slug}</span>
               <span>·</span>
               <span>Updated {formatRelativeTime(activePlaylist.updatedAt)}</span>
+              <span>·</span>
+              <span>{PLAYLIST_ORGANIZATION_LABELS[activePlaylist.organizationMode ?? 'custom']}</span>
               {linkedDeployment && (
                 <>
                   <span>·</span>
@@ -832,7 +888,12 @@ export const Playlists: React.FC = () => {
               className="px-2.5 py-1 rounded-md border border-neutral-200 dark:border-[#2D333B]">
               New folder
             </button>
-            <button onClick={() => void updatePlaylist(activePlaylist.id, organizeByCountry)}
+            <button
+              onClick={() => void updatePlaylist(
+                activePlaylist.id,
+                pl => ({ ...pl, organizationMode: 'country' }),
+                { organizationOnly: true },
+              )}
               className="px-2.5 py-1 rounded-md border border-neutral-200 dark:border-[#2D333B]">
               Organize by Country
             </button>
@@ -1283,10 +1344,12 @@ export const Playlists: React.FC = () => {
                   description: metaDraft.description.trim(),
                   slug: slugify(metaDraft.slug || metaDraft.name),
                   coverAccent: metaDraft.coverAccent,
-                }));
+                  organizationMode: metaDraft.organizationMode,
+                }), { organizationOnly: true });
                 if (!saved) return;
                 setEditMetaOpen(false);
-                pushToast('Playlist details updated', 'success');
+                pushToast('Playlist organization updated', 'success',
+                  'The deployed M3U will be republished without revalidating streams or EPG providers.');
               }}
               className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
             >
@@ -1323,6 +1386,26 @@ export const Playlists: React.FC = () => {
                   onChange={(e) => setMetaDraft((d) => ({ ...d, description: e.target.value }))}
                   className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
                 />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1.5">Organization</label>
+                <PlaylistModeSelect
+                  value={metaDraft.organizationMode}
+                  onChange={(organizationMode) => setMetaDraft(d => ({ ...d, organizationMode }))}
+                />
+                <div className="mt-2">
+                  <OrganizationPreview
+                    playlist={{ ...activePlaylist, organizationMode: metaDraft.organizationMode }}
+                    channelMap={channelMap}
+                    countries={countries}
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] text-neutral-500">
+                  Selected mode: {PLAYLIST_ORGANIZATION_LABELS[metaDraft.organizationMode]}. Existing channels,
+                  IDs, logos, EPG mappings, URLs and tokens are preserved on save. Automatic modes override
+                  folder/custom-group layout for export; folder definitions and assignments remain stored and
+                  return when Custom Folders is selected.
+                </p>
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1.5">Cover Accent</label>
@@ -1846,6 +1929,21 @@ export const Playlists: React.FC = () => {
                 placeholder="Optional summary of included channels…"
                 className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
               />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1.5">Organization</label>
+              <PlaylistModeSelect value={formOrganization} onChange={setFormOrganization} />
+              <div className="mt-2">
+                <OrganizationPreview
+                  playlist={{
+                    id: 'preview', name: 'Preview', description: '', slug: '', coverAccent: formAccent,
+                    iconName: 'tv', organizationMode: formOrganization, items: [], folders: [],
+                    createdAt: '', updatedAt: '', provenance: 'verified_backend',
+                  }}
+                  channelMap={channelMap}
+                  countries={countries}
+                />
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium mb-1.5">Cover Accent</label>

@@ -279,6 +279,7 @@ export interface VerifiedAdditionResult {
 }
 
 export type PlaylistOrganization = 'country_category' | 'category' | 'country' | 'folder' | 'ungrouped';
+export type PlaylistOrganizationMode = 'country' | 'category' | 'country_category_hierarchy' | 'custom';
 
 export interface PlaylistAssignment {
   organization: PlaylistOrganization;
@@ -319,6 +320,7 @@ export interface Playlist {
   coverAccent: string;
   iconName: 'tv' | 'globe' | 'film' | 'trophy' | 'newspaper' | 'sparkles' | 'layers';
   epgMatchingMode?: EpgMatchingMode;
+  organizationMode?: PlaylistOrganizationMode;
   items: PlaylistItem[];
   folders?: PlaylistFolder[];
   createdAt: string;

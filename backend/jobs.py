@@ -654,7 +654,8 @@ def publish(job, deployment, playlist, pairs, start, failures):
             if degraded:
                 raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
-                            playlist.get("folders", []), catalog_country_names(db))
+                            playlist.get("folders", []), catalog_country_names(db),
+                            playlist.get("organizationMode"))
         health = dict(coverage=dict(count), byCountry={k: dict(v) for k, v in metrics.items() if k != "total"},
                       providerFailures=failures, measuredAt=start.isoformat(), compressedGuideBytes=len(guide))
         percentage = round(100 * count["covered"] / max(1, count["channels"]))
@@ -746,7 +747,7 @@ def execute(job):
             with database() as db:
                 pairs = [(channel(db, ch["id"]), item) for ch, item in pairs]
         errors = []
-        if deployment["autoEpgUpdates"] or not args.get("scheduled"):
+        if not args.get("preserveSchedules") and (deployment["autoEpgUpdates"] or not args.get("scheduled")):
             errors = refresh_schedules(job, pairs, deployment["epgDurationDays"], start,
                                        playlist.get("epgMatchingMode", "automatic"))
         progress(job, "Publishing release", 0, 1)

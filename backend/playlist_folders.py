@@ -3,6 +3,9 @@
 from .store import get
 
 MODES = {"country_category", "category", "country", "folder", "ungrouped"}
+PLAYLIST_MODES = {"country", "category", "country_category_hierarchy", "custom"}
+AUTO_PLAYLIST_MODES = frozenset({"country", "category", "country_category_hierarchy"})
+HIERARCHY_SEPARATOR = " / "
 
 
 def folder_map(folders):
@@ -10,6 +13,9 @@ def folder_map(folders):
 
 
 def validate_organization(playlist):
+    organization_mode = playlist.get("organizationMode")
+    if organization_mode is not None and organization_mode not in PLAYLIST_MODES:
+        raise ValueError("Invalid playlist organization mode")
     folders = playlist.get("folders", [])
     if not isinstance(folders, list):
         raise ValueError("Invalid playlist folders")
@@ -54,9 +60,16 @@ def feed_country(channel, countries):
     return countries.get(code) or (name if name and name not in {"Unknown", "International"} else code)
 
 
-def group_title(item, channel, folders, countries):
+def group_title(item, channel, folders, countries, organization_mode=None):
     mode = item.get("organization")
     category = channel["category"]
+    if organization_mode in AUTO_PLAYLIST_MODES:
+        country = feed_country(channel, countries)
+        if organization_mode == "country":
+            return country
+        if organization_mode == "category":
+            return category
+        return f"{country}{HIERARCHY_SEPARATOR}{category}"
     if mode == "folder":
         path = []
         fid = item.get("folderId")

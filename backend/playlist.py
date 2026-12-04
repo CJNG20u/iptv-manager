@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from .catalog import make_channel, stream
-from .playlist_folders import folder_map, group_title
+from .playlist_folders import AUTO_PLAYLIST_MODES, folder_map, group_title
 from .store import put, timestamp
 
 ASSETS = Path(__file__).with_name("assets")
@@ -73,9 +73,15 @@ def clean(value):
     return str(value or "").replace('"', "'").replace("\n", " ").replace("\r", " ")
 
 
-def render(entries, guide_token, header="", folders=(), countries=None):
+def render(entries, guide_token, header="", folders=(), countries=None, organization_mode=None):
     by_id = folder_map(folders)
     countries = countries or {}
+    if organization_mode in AUTO_PLAYLIST_MODES:
+        entries = sorted(entries, key=lambda entry: (
+            group_title(entry[0], entry[1], by_id, countries, organization_mode).casefold(),
+            clean(entry[0].get("customName") or entry[1]["name"]).casefold(),
+            entry[2],
+        ))
     header = re.sub(r'\s+(?:x-tvg-url|url-tvg)="[^"]*"', "", header or "#EXTM3U")
     lines = [f'{header} x-tvg-url="{guide_token}" url-tvg="{guide_token}"' if guide_token else header]
     root = ET.Element("tv", {"generator-info-name": "Free IPTV EPG Manager"})
@@ -84,7 +90,7 @@ def render(entries, guide_token, header="", folders=(), countries=None):
         name = clean(item.get("customName") or ch["name"])
         info = item.get("m3uInfo", "#EXTINF:-1")
         attrs = {"tvg-id": cid, "tvg-logo": item.get("customLogoUrl") or ch.get("logoUrl"),
-                 "group-title": group_title(item, ch, by_id, countries)}
+                 "group-title": group_title(item, ch, by_id, countries, organization_mode)}
         for key, value in attrs.items():
             info = re.sub(rf'\s+{key}="[^"]*"', "", info)
             if value:

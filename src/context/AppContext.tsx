@@ -34,6 +34,7 @@ import {
   PlaylistItem,
   PlaylistEpgCoverage,
   PlaylistAssignment,
+  PlaylistOrganizationMode,
   StreamSource,
   VerifiedAdditionPreview,
   VerifiedAdditionResult,
@@ -186,8 +187,13 @@ interface AppContextValue {
     items?: PlaylistItem[];
     folders?: Playlist['folders'];
     assignment?: PlaylistAssignment;
+    organizationMode?: PlaylistOrganizationMode;
   }) => Promise<Playlist | null>;
-  updatePlaylist: (playlistId: string, updater: (prev: Playlist) => Playlist) => Promise<boolean>;
+  updatePlaylist: (
+    playlistId: string,
+    updater: (prev: Playlist) => Playlist,
+    options?: { organizationOnly?: boolean },
+  ) => Promise<boolean>;
   addChannelsToPlaylist: (playlistId: string, channelIds: string[], assignment?: PlaylistAssignment) => Promise<number | null>;
   addVerifiedChannelsToPlaylist: (
     playlistId: string,
@@ -454,6 +460,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id, name: data.name.trim(), description: data.description, slug: slugify(data.slug || data.name),
       coverAccent: data.coverAccent || '#6366f1', iconName: data.iconName || 'tv',
       epgMatchingMode: settings.epgMatchingMode,
+      organizationMode: data.organizationMode ?? 'country_category_hierarchy',
       items: data.items ?? [...new Set(data.channelIds ?? [])].map((channelId, order) => ({
         itemId: makeId(), channelId, order, ...(data.assignment ?? { organization: 'country_category' }),
       })),
@@ -471,11 +478,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return null;
     }
   };
-  const updatePlaylist: AppContextValue['updatePlaylist'] = (id, updater) => mutate(async () => {
+  const updatePlaylist: AppContextValue['updatePlaylist'] = (id, updater, options) => mutate(async () => {
     const old = stateRef.current.playlists.find(pl => pl.id === id);
     if (!old) throw new Error('Playlist is unavailable');
     const saved = await request<Playlist>(`/playlists/${encodeURIComponent(id)}`, 'PUT', {
       ...updater(old), baseUpdatedAt: old.updatedAt,
+      ...(options?.organizationOnly ? { organizationOnly: true } : {}),
     });
     savePlaylist(saved);
   });

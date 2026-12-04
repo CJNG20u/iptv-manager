@@ -40,6 +40,12 @@ Automatic batch discovery builds a stable scope from the active country, categor
 5. Use **Deployments** to choose a unique slug, validate, and publish. The Activity Logs show when the worker has finished. Copy or scan the M3U link into the player. Edits to an already deployed playlist enqueue a release at the same URL. A failed generation retains the previous working files. To restore a previous release, select its version in Deployment History.
 6. In **Workspace Overview**, the **Channels with EPG** card includes **View & Add to Playlist**. It opens the same live verified-EPG set used by the dashboard, with search, country, category and stream-health filters, pagination and cross-page selection. Review the exact new, duplicate and unavailable/untested additions before confirming. Deployed destinations publish M3U and XMLTV automatically while keeping permanent URLs, tokens and existing identifiers. Use **Sync EPG** on a playlist or deployment to refresh only the guide mappings while preserving membership, locked overrides and the last-known-good release on failure.
 
+### Playlist organization
+
+Create and edit playlist dialogs expose four organization modes: **By Country**, **By Category**, **Country → Category (Hierarchical)** and **Custom Folders**. The dialog previews the resulting groups before saving. Changing the mode of an existing deployed playlist republishes it at the same permanent URL without revalidating streams or contacting EPG providers. All channels, logos, stream URLs, `tvg-id` values, EPG overrides, deployment slugs and access tokens are retained.
+
+The hierarchical M3U export uses `group-title="Country / Category"` (for example, `group-title="United States / News"`). Legacy `country_category` items keep their existing `"Country | Category"` form. Standard M3U has no native nested-folder model, so the export does not duplicate entries to create country-level or **All Channels** nodes. A compatible player derives those parent nodes from the exported group titles. If xStreamLab's M3U parser does not already split hierarchical group titles, its parser/navigation must be updated to split `group-title` on `" / "` and build a country/category tree; it can then synthesize **All Channels** from all entries and **All <Country> Channels** from each country subtree without receiving duplicate channel entries. This repository does not modify xStreamLab.
+
 Each deployment exposes:
 
 - `/playlists/{slug}/playlist.m3u`

@@ -1,5 +1,37 @@
-import type { PlaylistAssignment, PlaylistFolder, PlaylistOrganization } from '../types/iptv';
+import type {
+  PlaylistAssignment, PlaylistFolder, PlaylistOrganization, PlaylistOrganizationMode,
+} from '../types/iptv';
 import { folderPath } from '../services/playlistFolders';
+
+export const PLAYLIST_ORGANIZATION_LABELS: Record<PlaylistOrganizationMode, string> = {
+  country: 'By Country',
+  category: 'By Category',
+  country_category_hierarchy: 'Country → Category (Hierarchical)',
+  custom: 'Custom Folders',
+};
+
+export function PlaylistModeSelect({ value, onChange, disabled }: {
+  value: PlaylistOrganizationMode;
+  onChange: (value: PlaylistOrganizationMode) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <label className="flex flex-wrap items-center gap-2 text-xs text-neutral-700 dark:text-neutral-200">
+      <span>Playlist organization</span>
+      <select
+        aria-label="Playlist organization"
+        value={value}
+        disabled={disabled}
+        onChange={event => onChange(event.target.value as PlaylistOrganizationMode)}
+        className="rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] px-2 py-1"
+      >
+        {Object.entries(PLAYLIST_ORGANIZATION_LABELS).map(([mode, label]) => (
+          <option key={mode} value={mode}>{label}</option>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 export function PlaylistOrganizationSelect({ value, onChange, folders = [], disabled }: {
   value: PlaylistAssignment;
