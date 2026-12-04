@@ -73,8 +73,7 @@ async def protect(request, call_next):
                                    headers={"WWW-Authenticate": 'Basic realm="IPTV Manager"'}))
     elif path.startswith(API + "/epg/sources") and not password:
         return finish(JSONResponse({"detail": "Set ADMIN_PASSWORD to manage XMLTV sources"}, 403))
-    elif management and not password and security.is_public_address(
-            security.client_address(request)) and not security.allow_public_admin():
+    elif management and not password and security.request_is_public(request) and not security.allow_public_admin():
         return finish(JSONResponse({
             "detail": "Set ADMIN_PASSWORD before exposing the management interface to a public network"
         }, 403))

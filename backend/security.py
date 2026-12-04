@@ -78,6 +78,24 @@ def is_public_address(value):
                                       or address.is_unspecified)
 
 
+PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded")
+
+
+def request_is_public(request):
+    """Treat proxied requests as public unless the proxy is explicitly trusted.
+
+    A TLS terminator on the Docker host makes every client look like a private
+    peer. Without this check an unauthenticated management interface could be
+    published by a reverse proxy even though the direct peer is loopback.
+    """
+    if is_public_address(client_address(request)):
+        return True
+    peer = request.client.host if request.client else ""
+    if any(request.headers.get(name) for name in PROXY_HEADERS):
+        return peer.casefold() not in trusted_proxies()
+    return False
+
+
 def same_origin(request):
     """Return True for same-origin writes, including TLS-terminating proxies."""
     origin = request.headers.get("origin")

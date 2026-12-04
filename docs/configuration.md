@@ -61,3 +61,9 @@ addresses cannot be spoofed.
 If a proxy rewrites `X-Forwarded-For`, list only the proxy address. The
 application trusts the first forwarded address only when the direct peer is in
 that list.
+
+Without `ADMIN_PASSWORD`, a request that carries proxy headers is treated as
+potentially public unless its direct peer is listed in `TRUSTED_PROXY_IPS`.
+This prevents a local TLS terminator from accidentally publishing an
+unauthenticated management interface. Set a password for any proxied
+deployment.

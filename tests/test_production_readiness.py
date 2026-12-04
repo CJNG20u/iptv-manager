@@ -154,6 +154,12 @@ class SecurityTests(Workspace):
         with patch.dict(os.environ, {"ADMIN_PASSWORD": ""}, clear=False), \
                 patch("backend.security.client_address", return_value="8.8.8.8"):
             self.assertEqual(self.client.get("/api/v1/state").status_code, 403)
+        # A loopback reverse proxy must not silently expose an unauthenticated
+        # interface unless it is explicitly trusted.
+        with patch.dict(os.environ, {"ADMIN_PASSWORD": ""}, clear=False):
+            proxied = self.client.get("/api/v1/state",
+                                      headers={"X-Forwarded-For": "203.0.113.9"})
+            self.assertEqual(proxied.status_code, 403)
         with patch.dict(os.environ, {"ADMIN_PASSWORD": "", "ADMIN_ALLOW_INSECURE_REMOTE": "true"},
                         clear=False), patch("backend.security.client_address", return_value="8.8.8.8"):
             self.assertEqual(self.client.get("/api/v1/state").status_code, 200)
