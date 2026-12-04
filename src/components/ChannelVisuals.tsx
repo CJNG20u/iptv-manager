@@ -126,7 +126,7 @@ export const MatchStatusIndicator: React.FC<{
   status: EpgMatchStatus;
   compact?: boolean;
 }> = ({ status, compact = false }) => {
-  const meta = MATCH_STATUS_META[status];
+  const meta = MATCH_STATUS_META[status] ?? MATCH_STATUS_META.unverified_source;
   const colorClass =
     meta.tone === 'emerald'
       ? 'text-emerald-700 dark:text-emerald-400'

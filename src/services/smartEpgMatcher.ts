@@ -69,8 +69,7 @@ export function resolvePlaylistItemEpgConfig(
   channel: Channel,
   item?: PlaylistItem
 ): ChannelEpgMappingConfig {
-  if (item?.epgOverride) return item.epgOverride;
-  if (channel.epgOverride) return channel.epgOverride;
+  const override = item?.epgOverride ?? channel.epgOverride;
 
   const selectedProv =
     channel.epgProviders.find((p) => p.providerId === channel.selectedEpgProviderId) ??
@@ -86,7 +85,7 @@ export function resolvePlaylistItemEpgConfig(
       ? 'exact_match'
       : 'possible_match');
 
-  return {
+  const defaultConfig: ChannelEpgMappingConfig = {
     selectedSuggestionId: selectedProv ? selectedProv.providerId : null,
     providerId: selectedProv?.providerSite ?? selectedProv?.providerId ?? null,
     providerName: selectedProv?.providerName ?? null,
@@ -107,5 +106,15 @@ export function resolvePlaylistItemEpgConfig(
       channel.epgIdentityConfidence ?? selectedProv?.matchConfidence ?? 0,
     scheduleAvailable: channel.scheduleDurationHours > 0,
     lastUpdatedAt: channel.lastValidatedAt ?? new Date().toISOString(),
+  };
+  if (!override) return defaultConfig;
+  return {
+    ...defaultConfig,
+    ...override,
+    fallbackProviderIds: override.fallbackProviderIds ?? [],
+    matchStatus: MATCH_STATUS_META[override.matchStatus] ? override.matchStatus : 'unverified_source',
+    identityConfidence: override.identityConfidence ?? 0,
+    scheduleAvailable: override.scheduleAvailable ?? (override.selectedSuggestionId === defaultConfig.selectedSuggestionId
+      && override.approved && defaultConfig.scheduleAvailable),
   };
 }
