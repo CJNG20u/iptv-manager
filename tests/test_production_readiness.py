@@ -185,6 +185,17 @@ class SecurityTests(Workspace):
             self.assertIn("Retry-After", limited.headers)
         security.reset_rate_limits()
 
+    def test_password_file_supports_docker_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            secret = Path(directory) / "password"
+            secret.write_text("file-secret\n", encoding="utf-8")
+            with patch.dict(os.environ, {"ADMIN_PASSWORD": "", "ADMIN_PASSWORD_FILE": str(secret),
+                                         "ADMIN_USERNAME": "admin"}, clear=False):
+                self.assertEqual(self.client.get("/api/v1/state").status_code, 401)
+                good = {"Authorization": "Basic " + base64.b64encode(b"admin:file-secret").decode()}
+                self.assertEqual(self.client.get("/api/v1/state", headers=good).status_code, 200)
+        os.environ.pop("ADMIN_PASSWORD_FILE", None)
+
     def test_xmltv_upload_size_is_bounded(self):
         payload = base64.b64encode(b"x" * (16 * 1024 * 1024 + 1)).decode()
         feed = self.channel("Upload.us@SD", "Upload", "US")
