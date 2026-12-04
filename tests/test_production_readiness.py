@@ -65,24 +65,29 @@ class Workspace(unittest.TestCase):
 class InternationalTests(Workspace):
     def test_unicode_catalog_search_and_country_filters(self):
         names = {
-            "Zürich.ch@SD": ("Zürich TV", "CH"),
-            "Tokyo.jp@SD": ("東京テレビ", "JP"),
+            "NewYork.us@SD": ("New York News", "US"),
+            "MexicoCity.mx@SD": ("Ciudad de México", "MX"),
             "SaoPaulo.br@SD": ("Café São Paulo", "BR"),
-            "Sydney.au@SD": ("Sydney News", "AU"),
+            "Berlin.de@SD": ("Berlin Aktuell", "DE"),
             "CapeTown.za@SD": ("Kaapstad Nuus", "ZA"),
+            "Tokyo.jp@SD": ("東京テレビ", "JP"),
+            "Mumbai.in@SD": ("मुंबई समाचार", "IN"),
+            "Sydney.au@SD": ("Sydney News", "AU"),
+            "Zürich.ch@SD": ("Zürich TV", "CH"),
         }
         for feed, (name, country) in names.items():
-            value = self.channel(feed, name, country)
+            self.channel(feed, name, country)
             with store.database() as db:
                 db.execute("UPDATE catalog SET search_name=? WHERE id=?",
                            (store.search_text(name, feed), feed))
         with store.database() as db:
             self.assertEqual(
                 {row["id"] for row in discovery.query(
-                    db, {"countries": ["CH", "JP", "BR", "AU", "ZA"]}, 0, 50)["channels"]},
+                    db, {"countries": sorted({country for _, country in names.values()})}, 0, 50)["channels"]},
                 set(names))
             for needle, expected in (("zurich", "Zürich.ch@SD"), ("東京", "Tokyo.jp@SD"),
-                                     ("sao paulo", "SaoPaulo.br@SD")):
+                                     ("sao paulo", "SaoPaulo.br@SD"),
+                                     ("mumbai", "Mumbai.in@SD")):
                 result = discovery.query(db, {"q": needle}, 0, 50)
                 self.assertIn(expected, [row["id"] for row in result["channels"]])
             self.assertEqual(discovery.ids(db, {"countries": ["JP"]}), ["Tokyo.jp@SD"])
