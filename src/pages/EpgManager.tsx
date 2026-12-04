@@ -224,11 +224,14 @@ export const EpgManager: React.FC = () => {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-display font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
+        <div className="min-w-0">
+          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" /> Guide operations
+          </div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text)] sm:text-3xl">
             EPG Manager
           </h1>
-          <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          <p className="mt-1.5 max-w-3xl text-sm text-[var(--muted)]">
             Inspect 3-day television guides, detect missing or incomplete schedules, and map exact XMLTV channel IDs.
           </p>
         </div>
@@ -236,7 +239,7 @@ export const EpgManager: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={scrollToNow}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
+            className="btn-secondary"
           >
             <Clock className="w-3.5 h-3.5 text-emerald-500" />
             <span>Jump to Now</span>
@@ -259,7 +262,7 @@ export const EpgManager: React.FC = () => {
 
       {/* Live EPG Retrieval Progress Bar */}
       {activeEpgJob && (
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-emerald-500/40 p-4">
+        <div className="premium-card border border-emerald-500/40 p-4">
           <div className="flex items-center justify-between gap-4 text-xs">
             <span className="font-medium text-neutral-900 dark:text-neutral-100">
               {activeEpgJob.title} — {activeEpgJob.detail}
@@ -321,7 +324,7 @@ export const EpgManager: React.FC = () => {
       </div>
 
       {/* Filters & 3-Day Schedule Navigation */}
-      <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="premium-card border border-neutral-200 dark:border-[#242930] p-4 flex flex-wrap items-center justify-between gap-3">
         {/* 3-Day Switcher */}
         <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]">
           {dayOptions.map((d) => (
@@ -395,7 +398,7 @@ export const EpgManager: React.FC = () => {
       </div>
 
       {/* Traditional TV Guide Timeline Grid */}
-      <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
+      <div className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden">
         {searchError && lookupKey && <p role="status" className="px-4 py-2 text-xs text-amber-600">{searchError}</p>}
         {(!stateReady || searchPending) && filteredChannels.length === 0 ? (
           <div className="p-8 text-center text-sm text-neutral-500" role="status">Loading channels…</div>
@@ -622,7 +625,7 @@ export const EpgManager: React.FC = () => {
 
       {/* Selected Programme Details Panel */}
       {selectedProgramme && (
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6">
+        <div className="premium-card border border-neutral-200 dark:border-[#242930] p-6">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-start gap-3.5 min-w-0">
               <ChannelLogo
@@ -695,7 +698,7 @@ export const EpgManager: React.FC = () => {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-xl rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+          <div className="w-full max-w-xl premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-center gap-3">
                 <ChannelLogo

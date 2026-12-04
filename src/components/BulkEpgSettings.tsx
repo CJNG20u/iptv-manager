@@ -71,7 +71,7 @@ export function BulkEpgSettings() {
   const payload = () => draft && { ...draft, countries: draft.countries.toUpperCase().split(/[\s,]+/).filter(Boolean) };
 
   return (
-    <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-4">
+    <section className="premium-card border border-neutral-200 dark:border-[#242930] p-6 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base font-display font-semibold">Custom EPG Sources</h2>
         {settings.authEnabled && <button className={BUTTON} onClick={() => edit()}>Add XMLTV source</button>}
@@ -124,7 +124,7 @@ export function BulkEpgSettings() {
       )}
       {draft && (
         <div role="dialog" aria-modal="true" aria-label="XMLTV source" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
-          <form className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-xl bg-white dark:bg-[#171A1D] p-5 space-y-3"
+          <form className="w-full max-w-lg max-h-[90vh] overflow-y-auto premium-card p-5 space-y-3"
             onSubmit={event => {
               event.preventDefault();
               void run(async () => {
@@ -185,7 +185,7 @@ export function BulkEpgSettings() {
         }} />
       {browse && (
         <div role="dialog" aria-modal="true" aria-label="Browse XMLTV channels" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
-          <div className="w-full max-w-lg rounded-xl bg-white dark:bg-[#171A1D] p-5 space-y-3">
+          <div className="w-full max-w-lg premium-card p-5 space-y-3">
             <div className="flex justify-between"><h3 className="font-semibold">{browse.name}</h3>
               <button className={BUTTON} onClick={() => setBrowse(null)}>Close</button></div>
             <input className={INPUT} aria-label="Search provider channels" placeholder="Search channel names or IDs" value={search}

@@ -232,11 +232,14 @@ export const Deployments: React.FC = () => {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-display font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
+        <div className="min-w-0">
+          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" /> Published endpoints
+          </div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text)] sm:text-3xl">
             Deployments
           </h1>
-          <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          <p className="mt-1.5 max-w-3xl text-sm text-[var(--muted)]">
             Publish permanent M3U and XMLTV URLs for TiviMate, Jellyfin, Kodi, VLC, and other IPTV players.
           </p>
         </div>
@@ -252,7 +255,7 @@ export const Deployments: React.FC = () => {
       </div>
 
       {/* Permanent URL Guarantee Banner */}
-      <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-600 dark:text-neutral-400">
+      <div className="premium-card border border-neutral-200 dark:border-[#242930] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-600 dark:text-neutral-400">
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
           <span>
@@ -267,7 +270,7 @@ export const Deployments: React.FC = () => {
 
       {/* Deployments List */}
       {deployments.length === 0 ? (
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
+        <div className="premium-card border border-neutral-200 dark:border-[#242930] p-12 text-center">
           <Rocket className="w-8 h-8 text-neutral-400 mx-auto" />
           <h2 className="mt-3 text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
             No deployed playlists yet
@@ -310,7 +313,7 @@ export const Deployments: React.FC = () => {
             return (
               <div
                 key={dep.id}
-                className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden"
+                className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden"
               >
                 {/* Deployment Header */}
                 <div className="p-6 border-b border-neutral-200 dark:border-[#242930] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -516,7 +519,7 @@ export const Deployments: React.FC = () => {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-2xl rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+          <div className="w-full max-w-2xl premium-card border border-neutral-200 dark:border-[#272C33] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
             {/* Wizard Header */}
             <div className="px-6 py-4 border-b border-neutral-200 dark:border-[#242930] flex items-center justify-between gap-3">
               <div>
@@ -926,7 +929,7 @@ export const Deployments: React.FC = () => {
       {/* Restore Previous Version Modal */}
       {versionsModalDep && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-lg rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
+          <div className="w-full max-w-lg premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h3 className="text-base font-display font-semibold">

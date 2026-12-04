@@ -666,7 +666,7 @@ export const Playlists: React.FC = () => {
         </div>
 
         {/* Live Coverage & Health Strip */}
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-5 space-y-5">
+        <div className="premium-card border border-neutral-200 dark:border-[#242930] p-5 space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
             <div className="md:col-span-5">
               <div className="flex items-center justify-between text-xs mb-1.5">
@@ -912,7 +912,7 @@ export const Playlists: React.FC = () => {
 
         {/* Channel Order Table (Drag-and-Drop enabled) */}
         {rows.length === 0 ? (
-          <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
+          <div className="premium-card border border-neutral-200 dark:border-[#242930] p-12 text-center">
             <p className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
               This playlist has no channels yet
             </p>
@@ -935,7 +935,7 @@ export const Playlists: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
+          <div className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
@@ -1270,7 +1270,7 @@ export const Playlists: React.FC = () => {
         {folderDraft && (
           <div role="dialog" aria-modal="true" aria-label={folderDraft.id ? 'Rename folder' : 'New folder'}
             className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
-            <form onSubmit={saveFolder} className="w-full max-w-sm space-y-4 rounded-xl bg-white dark:bg-[#171A1D] p-5">
+            <form onSubmit={saveFolder} className="w-full max-w-sm space-y-4 premium-card p-5">
               <h3 className="font-semibold">{folderDraft.id ? 'Rename folder' : folderDraft.parentId ? 'New subfolder' : 'New folder'}</h3>
               <input aria-label="Folder name" autoFocus required value={folderDraft.name}
                 onChange={event => setFolderDraft({ ...folderDraft, name: event.target.value })}
@@ -1289,7 +1289,7 @@ export const Playlists: React.FC = () => {
         {moveTarget && (
           <div role="dialog" aria-modal="true" aria-label="Move to Folder"
             className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
-            <form onSubmit={submitMove} className="w-full max-w-sm space-y-4 rounded-xl bg-white dark:bg-[#171A1D] p-5">
+            <form onSubmit={submitMove} className="w-full max-w-sm space-y-4 premium-card p-5">
               <h3 className="font-semibold">Move to Folder ({moveTarget.size})</h3>
               <PlaylistOrganizationSelect value={moveAssignment} onChange={setMoveAssignment} folders={activePlaylist.folders} />
               <div className="flex justify-end gap-3 text-sm">
@@ -1303,7 +1303,7 @@ export const Playlists: React.FC = () => {
         {/* Bulk Group Modal */}
         {bulkGroupOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-            <div className="w-full max-w-sm rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-5 shadow-xl space-y-4">
+            <div className="w-full max-w-sm premium-card border border-neutral-200 dark:border-[#272C33] p-5 shadow-xl space-y-4">
               <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                 Assign Custom Group ({selectedItemIds.size} channels)
               </h3>
@@ -1352,7 +1352,7 @@ export const Playlists: React.FC = () => {
                 pushToast('Playlist organization updated', 'success',
                   'The deployed M3U will be republished without revalidating streams or EPG providers.');
               }}
-              className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
+              className="w-full max-w-md premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
             >
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-display font-semibold">Edit Playlist Settings</h3>
@@ -1524,7 +1524,7 @@ export const Playlists: React.FC = () => {
         {/* Preview Generated M3U / XMLTV Modal */}
         {previewModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
-            <div className="w-full max-w-3xl max-h-[85vh] rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] flex flex-col shadow-2xl">
+            <div className="w-full max-w-3xl max-h-[85vh] premium-card border border-neutral-200 dark:border-[#272C33] flex flex-col shadow-2xl">
               <div className="px-6 py-4 border-b border-neutral-200 dark:border-[#242930] flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <FileCode2 className="w-5 h-5 text-emerald-500" />
@@ -1607,7 +1607,7 @@ export const Playlists: React.FC = () => {
         {/* Replacement Stream / Alternative EPG Modal */}
         {fixModal && channelMap[fixModal.channelId] && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-            <div className="w-full max-w-lg rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
+            <div className="w-full max-w-lg premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <h3 className="text-base font-display font-semibold">
@@ -1695,11 +1695,14 @@ export const Playlists: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-display font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
+        <div className="min-w-0">
+          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" /> Curated lineups
+          </div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text)] sm:text-3xl">
             My Playlists
           </h1>
-          <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          <p className="mt-1.5 max-w-3xl text-sm text-[var(--muted)]">
             Build unlimited independent M3U playlists, customize groups, validate streams, and export XMLTV guides.
           </p>
         </div>
@@ -1707,7 +1710,7 @@ export const Playlists: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={() => setImportOpen(true)}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
+            className="btn-secondary"
           >
             <Upload className="w-4 h-4" />
             <span>Import M3U</span>
@@ -1725,7 +1728,7 @@ export const Playlists: React.FC = () => {
       {!stateReady && playlists.length === 0 ? (
         <p role="status" className="text-sm text-neutral-500">Loading playlists…</p>
       ) : playlists.length === 0 ? (
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
+        <div className="premium-card border border-neutral-200 dark:border-[#242930] p-12 text-center">
           <Tv className="w-8 h-8 text-neutral-400 mx-auto" />
           <h2 className="mt-3 text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
             No custom playlists yet
@@ -1757,7 +1760,7 @@ export const Playlists: React.FC = () => {
             return (
               <div
                 key={pl.id}
-                className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 flex flex-col justify-between gap-5"
+                className="premium-card border border-neutral-200 dark:border-[#242930] p-6 flex flex-col justify-between gap-5"
               >
                 <div>
                   <div className="flex items-start justify-between gap-4">
@@ -1888,7 +1891,7 @@ export const Playlists: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleCreatePlaylist}
-            className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
+            className="w-full max-w-md premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-display font-semibold">Create New Playlist</h3>
@@ -1987,7 +1990,7 @@ export const Playlists: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleImportM3u}
-            className="w-full max-w-lg rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
+            className="w-full max-w-lg premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-display font-semibold">Import Existing M3U</h3>

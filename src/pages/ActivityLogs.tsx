@@ -100,11 +100,14 @@ export const ActivityLogs: React.FC = () => {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-display font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
-            Activity Logs & Background Tasks
+        <div className="min-w-0">
+          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" /> Live operations
+          </div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text)] sm:text-3xl">
+            Activity Logs &amp; Background Tasks
           </h1>
-          <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          <p className="mt-1.5 max-w-3xl text-sm text-[var(--muted)]">
             Track long-running discovery, stream probes, EPG retrieval jobs, and deployment refresh events in real time.
           </p>
         </div>
@@ -117,7 +120,7 @@ export const ActivityLogs: React.FC = () => {
                 'Background Stream Health Sweep'
               )
             }
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
+            className="btn-secondary"
           >
             <Play className="w-3.5 h-3.5 text-emerald-500" />
             <span>Run Stream Probe</span>
@@ -125,7 +128,7 @@ export const ActivityLogs: React.FC = () => {
           <button
             onClick={() => runFindMissingEpgJob(undefined, 'Background Missing EPG Sweep')}
             disabled={channels.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] disabled:opacity-40 whitespace-nowrap"
+            className="btn-secondary disabled:opacity-40"
           >
             <Play className="w-3.5 h-3.5 text-emerald-500" />
             <span>Run EPG Sweep ({channels.length.toLocaleString()})</span>
@@ -148,7 +151,7 @@ export const ActivityLogs: React.FC = () => {
           </button>
           <button
             onClick={handleExportLogs}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
+            className="btn-secondary"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export JSON</span>
@@ -165,7 +168,7 @@ export const ActivityLogs: React.FC = () => {
       </div>
 
       {/* Background Tasks Panel */}
-      <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
+      <section className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden">
         <div className="px-6 py-4 border-b border-neutral-200 dark:border-[#242930] flex items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
@@ -249,7 +252,7 @@ export const ActivityLogs: React.FC = () => {
       </section>
 
       {/* Filter Bar */}
-      <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="premium-card border border-neutral-200 dark:border-[#242930] p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="relative flex-1 min-w-[220px] max-w-md">
           <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
@@ -306,7 +309,7 @@ export const ActivityLogs: React.FC = () => {
       </div>
 
       {/* Log Stream */}
-      <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
+      <div className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden">
         {filteredLogs.length === 0 ? (
           <div className="p-12 text-center text-sm text-neutral-500 dark:text-neutral-400">
             No log entries match your current filter.

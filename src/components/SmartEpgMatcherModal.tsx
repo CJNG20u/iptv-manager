@@ -991,7 +991,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
         {/* Incompatible Feed Manual Confirmation Overlay */}
         {mismatchConfirm && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-            <div className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-amber-500/40 p-6 shadow-2xl space-y-4">
+            <div className="w-full max-w-md premium-card border border-amber-500/40 p-6 shadow-2xl space-y-4">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
                 <div>

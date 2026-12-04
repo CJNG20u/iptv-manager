@@ -443,11 +443,14 @@ export const DiscoverChannels: React.FC = () => {
     <div className="space-y-6 pb-20">
       {/* Header & Primary Action */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-display font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
+        <div className="min-w-0">
+          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" /> Channel discovery
+          </div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text)] sm:text-3xl">
             Discover Public Channels
           </h1>
-          <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          <p className="mt-1.5 max-w-3xl text-sm text-[var(--muted)]">
             Filter worldwide free-to-air channels by country, category, resolution, and verified EPG availability.
           </p>
         </div>
@@ -469,7 +472,7 @@ export const DiscoverChannels: React.FC = () => {
           <button
             onClick={handleFindWorkingChannels}
             disabled={total === 0 || workingSearchActive || preparingDiscoverySearch}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border border-emerald-600/50 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+            className="btn-secondary disabled:cursor-not-allowed"
             title={workingSearchActive ? 'A working-channel search is already queued or running' : 'Validate both verified schedule availability and actual stream playback for every matching feed across all pages'}
           >
             <Play className="w-4 h-4" />
@@ -512,7 +515,7 @@ export const DiscoverChannels: React.FC = () => {
 
       {/* Live Discovery Progress */}
       {activeDiscoveryJob && (
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-emerald-500/40 p-4">
+        <div className="premium-card border border-emerald-500/40 p-4">
           <div className="flex items-center justify-between gap-4 text-xs">
             <span className="font-medium text-neutral-900 dark:text-neutral-100">
               {activeDiscoveryJob.title} — {activeDiscoveryJob.detail}
@@ -549,7 +552,7 @@ export const DiscoverChannels: React.FC = () => {
       />
 
       {/* Filter Panel */}
-      <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-4 space-y-4">
+      <div className="premium-card border border-neutral-200 dark:border-[#242930] p-4 space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-3">
           {/* Channel Search */}
           <div className="lg:col-span-4 relative">
@@ -931,7 +934,7 @@ export const DiscoverChannels: React.FC = () => {
         </div>
       </div>
       {!catalog ? null : filteredChannels.length === 0 ? (
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
+        <div className="premium-card border border-neutral-200 dark:border-[#242930] p-12 text-center">
           <p className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
             No channels match your filters
           </p>
@@ -947,7 +950,7 @@ export const DiscoverChannels: React.FC = () => {
         </div>
       ) : viewMode === 'table' ? (
         /* Table View */
-        <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
+        <div className="premium-card border border-neutral-200 dark:border-[#242930] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -1201,7 +1204,7 @@ export const DiscoverChannels: React.FC = () => {
             return (
               <div
                 key={ch.id}
-                className={`rounded-xl bg-white dark:bg-[#171A1D] border transition-colors p-5 flex flex-col justify-between ${
+                className={`premium-card border transition-colors p-5 flex flex-col justify-between ${
                   isSelected
                     ? 'border-emerald-500 ring-1 ring-emerald-500/30'
                     : 'border-neutral-200 dark:border-[#242930] hover:border-neutral-300 dark:hover:border-[#323942]'
@@ -1429,7 +1432,7 @@ export const DiscoverChannels: React.FC = () => {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
+          <div className="w-full max-w-md premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
@@ -1521,7 +1524,7 @@ export const DiscoverChannels: React.FC = () => {
         >
           <form
             onSubmit={handleCreatePlaylistSubmit}
-            className="w-full max-w-md rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
+            className="w-full max-w-md premium-card border border-neutral-200 dark:border-[#272C33] p-6 shadow-xl space-y-4"
           >
             <div className="flex items-center justify-between gap-3">
               <div>
