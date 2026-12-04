@@ -8,7 +8,7 @@ export type CoverageFilter =
 export function coverageStats(rows: PlaylistEpgCoverage[]) {
   const countries = new Map<string, { total: number; verified: number }>();
   const providers = new Map<string, { name: string; verified: number }>();
-  const counts = { verified: 0, potential: 0, missing: 0 };
+  const counts = { verified: 0, partial: 0, potential: 0, missing: 0 };
   let lastRefresh: string | null = null;
   for (const row of rows) {
     counts[row.status]++;
