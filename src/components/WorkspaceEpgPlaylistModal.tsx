@@ -45,6 +45,7 @@ interface Props {
 export const WorkspaceEpgPlaylistModal: React.FC<Props> = ({ open, onClose, metricCount }) => {
   const {
     countries,
+    workspaceChannels,
     catalogCategories,
     playlists,
     jobs,
@@ -79,6 +80,21 @@ export const WorkspaceEpgPlaylistModal: React.FC<Props> = ({ open, onClose, metr
     () => Array.from(new Set([...ALL_CATEGORIES, ...catalogCategories])).sort(),
     [catalogCategories],
   );
+  const countryOptions = useMemo(() => {
+    const byCode = new Map(countries.map(country => [country.code, country]));
+    for (const channel of workspaceChannels) {
+      if (channel.countryCode && !byCode.has(channel.countryCode)) {
+        byCode.set(channel.countryCode, {
+          code: channel.countryCode,
+          name: channel.countryName || channel.countryCode,
+          flag: channel.countryFlag,
+          region: 'Americas',
+          defaultTimezone: 'UTC',
+        });
+      }
+    }
+    return [...byCode.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [countries, workspaceChannels]);
   const selectedIds = useMemo(() => Array.from(selected), [selected]);
   const selectionKey = selectedIds.sort().join('\u0000');
 
@@ -263,14 +279,14 @@ export const WorkspaceEpgPlaylistModal: React.FC<Props> = ({ open, onClose, metr
                 onClick={() => { setCountryCodes([]); setPage(0); }}>
                 All countries
               </button>
-              {countries.map(country => (
+              {countryOptions.map(country => (
                 <label key={country.code} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-neutral-100 dark:hover:bg-[#232830]">
                   <input type="checkbox" checked={countryCodes.includes(country.code)}
                     onChange={() => toggleCountry(country.code)} />
                   <span>{country.flag} {country.name}</span>
                 </label>
               ))}
-              {countries.length === 0 && <p className="px-2 py-2 text-xs text-neutral-500">Country catalog is loading…</p>}
+              {countryOptions.length === 0 && <p className="px-2 py-2 text-xs text-neutral-500">Country data is loading…</p>}
             </div>
           </details>
 

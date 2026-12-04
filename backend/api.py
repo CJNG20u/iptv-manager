@@ -426,6 +426,20 @@ def playlist_addition_ids(value):
     return list(dict.fromkeys(ids))
 
 
+def playlist_item_feed(db, item):
+    """Stable feed identity for an existing item, even if its channel doc is gone."""
+    cid = item.get("channelId")
+    ch = channel(db, cid) if isinstance(cid, str) else None
+    if ch:
+        return (ch.get("sourceFeedId") or item.get("sourceFeedId")
+                or ch.get("id") or cid)
+    for key in ("sourceFeedId", "publishedId"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            return value.split("~", 1)[0]
+    return cid
+
+
 def stream_health_bucket(ch):
     status = ch.get("streamStatus")
     if status == "verified":
@@ -438,10 +452,7 @@ def stream_health_bucket(ch):
 
 
 def verified_addition_preview(db, playlist, ids):
-    present = set()
-    for item in playlist["items"]:
-        existing = channel(db, item["channelId"])
-        present.add(discovery.feed_id(existing) if existing else item["channelId"])
+    present = {playlist_item_feed(db, item) for item in playlist["items"]}
     start = engine.now()
     new_ids = []
     seen = set()
@@ -493,8 +504,22 @@ def append_playlist_channels(pid: str, value: dict):
                 raise HTTPException(409, "The playlist or selection changed. Review a new preview before adding.")
             ids = preview["newIds"]
         else:
-            present = {item["channelId"] for item in existing["items"]}
-            ids = [cid for cid in ids if cid not in present]
+            present = {playlist_item_feed(db, item) for item in existing["items"]}
+            seen = set()
+            additions = []
+            for cid in ids:
+                if cid in present:
+                    continue
+                ch = channel(db, cid)
+                if ch:
+                    feed = discovery.feed_id(ch)
+                    if feed in present or feed in seen:
+                        continue
+                    seen.add(feed)
+                # A missing feed reaches persist_playlist so organization
+                # validation and the existing 404 response remain unchanged.
+                additions.append(cid)
+            ids = additions
         assignment = {"organization": value.get("organization", "country_category"), "folderId": value.get("folderId")}
         additions = [dict(itemId=uuid4().hex, channelId=cid, **assignment) for cid in ids]
         playlist = existing

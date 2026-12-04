@@ -852,6 +852,14 @@ class ApiTests(unittest.TestCase):
         with store.database() as db:
             schedules.save(db, "provider", feed, key, document(feed, title, start or engine.now()))
 
+    def save_multi_day_epg(self, feed):
+        base = engine.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        entries = [(f"Programme {day}-{hour}", base + timedelta(days=day, hours=hour),
+                    base + timedelta(days=day, hours=hour + 1))
+                   for day in range(3) for hour in (8, 12)]
+        with store.database() as db:
+            schedules.save(db, "provider", feed, f"key-{feed}", timeline(feed, entries))
+
     def mapping_for(self, feed):
         return ("provider", ET.Element("channel", site_id=f"key-{feed}"))
 
@@ -877,6 +885,9 @@ class ApiTests(unittest.TestCase):
         for feed, country in (("US1.us@SD", "US"), ("MX1.mx@SD", "MX"), ("CA1.ca@SD", "CA")):
             self.workspace_channel(feed, country=country)
             self.save_verified_epg(feed)
+        # EPG-only workspace entries (no verified stream) must still be visible.
+        self.workspace_channel("DE1.de@SD", country="DE", stream_status="not_tested", epg_override={})
+        self.save_verified_epg("DE1.de@SD")
         self.workspace_channel("NoSchedule.us@SD")
         outside = self.add_catalog(catalog_channel("Outside.us@SD", "Outside workspace"))
         self.save_verified_epg(outside["id"])
@@ -884,13 +895,15 @@ class ApiTests(unittest.TestCase):
         state = self.mapped_get("/api/v1/state").json()
         dashboard = sum(1 for ch in state["channels"] if ch["epgStatus"] in {"verified", "partial"})
         page = self.mapped_get("/api/v1/workspace/epg-channels").json()
-        self.assertEqual(dashboard, 3)
+        self.assertEqual(dashboard, 4)
         self.assertEqual(page["total"], dashboard)
         self.assertEqual({ch["id"] for ch in page["channels"]},
-                         {"US1.us@SD", "MX1.mx@SD", "CA1.ca@SD"})
+                         {"US1.us@SD", "MX1.mx@SD", "CA1.ca@SD", "DE1.de@SD"})
 
         mexico = self.mapped_get("/api/v1/workspace/epg-channels", params={"countries": "MX"}).json()
         self.assertEqual([ch["id"] for ch in mexico["channels"]], ["MX1.mx@SD"])
+        germany = self.mapped_get("/api/v1/workspace/epg-channels", params={"countries": "DE"}).json()
+        self.assertEqual([ch["id"] for ch in germany["channels"]], ["DE1.de@SD"])
         ids = self.mapped_get("/api/v1/workspace/epg-channels/ids", params={"countries": "US,CA"}).json()
         self.assertEqual(ids["total"], 2)
         self.assertEqual(set(ids["ids"]), {"US1.us@SD", "CA1.ca@SD"})
@@ -902,7 +915,7 @@ class ApiTests(unittest.TestCase):
         updated_state = self.mapped_get("/api/v1/state").json()
         updated_dashboard = sum(1 for ch in updated_state["channels"]
                                 if ch["epgStatus"] in {"verified", "partial"})
-        self.assertEqual(updated["total"], 4)
+        self.assertEqual(updated["total"], 5)
         self.assertEqual(updated["total"], updated_dashboard)
 
         # An expired schedule drops out of both the metric and the modal.
@@ -911,9 +924,19 @@ class ApiTests(unittest.TestCase):
         expired_state = self.mapped_get("/api/v1/state").json()
         expired_dashboard = sum(1 for ch in expired_state["channels"]
                                 if ch["epgStatus"] in {"verified", "partial"})
-        self.assertEqual(expired["total"], 3)
+        self.assertEqual(expired["total"], 4)
         self.assertEqual(expired["total"], expired_dashboard)
         self.assertNotIn("US1.us@SD", {ch["id"] for ch in expired["channels"]})
+
+    def test_workspace_country_filter_falls_back_to_feed_metadata(self):
+        channel = self.workspace_channel("Fallback.fr@SD", country="FR")
+        channel["countryCode"] = ""
+        with store.database() as db:
+            store.put(db, "channel", channel)
+        self.save_verified_epg(channel["id"])
+        result = self.mapped_get("/api/v1/workspace/epg-channels",
+                                 params={"countries": "FR"}).json()
+        self.assertEqual([ch["id"] for ch in result["channels"]], ["Fallback.fr@SD"])
 
     def test_workspace_epg_paginates_and_filters_stream_health(self):
         for index in range(55):
@@ -921,13 +944,22 @@ class ApiTests(unittest.TestCase):
             self.workspace_channel(feed, stream_status="unavailable" if index == 0 else "verified",
                                    epg_override={} if index == 0 else None)
             self.save_verified_epg(feed)
-        first = self.mapped_get("/api/v1/workspace/epg-channels").json()
-        second = self.mapped_get("/api/v1/workspace/epg-channels", params={"page": 1}).json()
+        discovery.clear_workspace_epg_cache()
+        with patch("backend.discovery.assess_epg", wraps=discovery.assess_epg) as assess:
+            first = self.mapped_get("/api/v1/workspace/epg-channels").json()
+            first_calls = assess.call_count
+            assess.reset_mock()
+            second = self.mapped_get("/api/v1/workspace/epg-channels", params={"page": 1}).json()
+            second_calls = assess.call_count
         self.assertEqual(first["total"], 55)
         self.assertEqual(len(first["channels"]), 50)
         self.assertTrue(first["more"])
         self.assertEqual(len(second["channels"]), 5)
         self.assertFalse(second["more"])
+        # The first request builds the workspace summary; paging only serializes
+        # the visible page instead of reassessing every workspace feed.
+        self.assertGreaterEqual(first_calls, 55)
+        self.assertEqual(second_calls, 0)
         self.assertFalse({ch["id"] for ch in first["channels"]} & {ch["id"] for ch in second["channels"]})
         unavailable = self.mapped_get("/api/v1/workspace/epg-channels",
                                       params={"stream_status": "unavailable"}).json()
@@ -958,6 +990,34 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([item["itemId"] for item in saved_playlist["items"]],
                          [item["itemId"] for item in playlist["items"]])
         self.assertEqual(saved["accessToken"], dep["accessToken"])
+
+    def test_sync_rejects_a_materially_degraded_guide(self):
+        playlist = self.client.post("/api/v1/import", json={"name": "Degraded sync", "text":
+            '#EXTM3U\n#EXTINF:-1,Sample\nhttps://example.org/sample\n'}).json()
+        feed = playlist["items"][0]["channelId"]
+        self.save_multi_day_epg(feed)
+        dep = self.client.put("/api/v1/deployments/degraded", json={
+            "playlistId": playlist["id"], "name": "Degraded", "slug": "degraded",
+            "autoStreamUpdates": False, "autoEpgUpdates": True,
+            "refreshIntervalHours": 12, "epgDurationDays": 3, "accessTokenEnabled": False,
+        }).json()
+        self.run_last_job_mapped()
+        before = self.client.get("/playlists/degraded/playlist.m3u").text
+        with store.database() as db:
+            assert store.get(db, "deployment", dep["id"])["currentVersion"] == 1
+
+        # Replacing a six-programme, three-day guide with one short programme
+        # must retain the working release instead of publishing the regression.
+        self.save_verified_epg(feed)
+        self.client.post(f"/api/v1/deployments/{dep['id']}/sync-epg", json={})
+        with patch("backend.jobs.refresh_schedules", return_value=[]), \
+                patch("backend.schedules.mappings", side_effect=lambda value: [self.mapping_for(value)]):
+            with self.assertRaisesRegex(ValueError, "Previous release retained"):
+                self.run_last_job()
+        with store.database() as db:
+            saved = store.get(db, "deployment", dep["id"])
+        self.assertEqual(saved["currentVersion"], 1)
+        self.assertEqual(self.client.get("/playlists/degraded/playlist.m3u").text, before)
 
     def test_verified_addition_preview_add_publish_and_sync_preserve_release(self):
         playlist = self.client.post("/api/v1/import", json={"name": "Target", "text":
@@ -1010,6 +1070,11 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(result["jobs"][0]["args"]["preserveGuide"])
         self.assertEqual(len(result["jobs"][0]["args"]["requiredEpgItems"]), 2)
 
+        # The ordinary add path also compares feed identity, not only channel IDs.
+        skipped = self.client.post(path, json={"channelIds": [duplicate["id"]]}).json()
+        self.assertEqual(skipped["added"], 0)
+        self.assertEqual(len(skipped["playlist"]["items"]), 3)
+
         self.run_last_job_mapped()
         published = self.client.get(before_url, params=token)
         self.assertEqual(published.status_code, 200)
@@ -1061,7 +1126,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(synced["currentVersion"], 4)
         self.assertEqual([item["itemId"] for item in synced_playlist["items"]],
                          [item["itemId"] for item in playlist_now["items"]])
+        self.assertEqual([item["publishedId"] for item in synced_playlist["items"]],
+                         [item["publishedId"] for item in playlist_now["items"]])
+        self.assertEqual([item["order"] for item in synced_playlist["items"]],
+                         [item["order"] for item in playlist_now["items"]])
         self.assertEqual(synced_playlist["items"][0]["epgOverride"], locked)
+        self.assertEqual(synced_playlist["updatedAt"], playlist_now["updatedAt"])
+        self.assertEqual(synced["slug"], dep["slug"])
         self.assertEqual(synced["accessToken"], dep["accessToken"])
         published = self.client.get(before_url, params=token)
         self.assertEqual(published.status_code, 200)

@@ -1,14 +1,19 @@
 """Shared catalog filtering, EPG serialization and discovery scope helpers."""
 import json
 import math
+import threading
+import time
 from typing import NamedTuple
 
-from . import bulk_epg, engine, schedules
+from . import bulk_epg, engine, schedules, store
 from .store import channel, collect, get
 
 EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
 VERIFIED_EPG_STATUSES = ("verified", "partial")
 FAILED_STREAMS = ("unavailable", "timeout", "unsupported", "authentication_required")
+WORKSPACE_CACHE_SECONDS = 10
+_WORKSPACE_CACHE_LOCK = threading.Lock()
+_WORKSPACE_CACHE = None
 
 
 def feed_id(ch):
@@ -33,6 +38,18 @@ def workspace_channel_ids(db):
     return ids
 
 
+def channel_country_codes(ch):
+    """The country shown in the workspace, with feed metadata only as a fallback."""
+    code = ch.get("countryCode")
+    if code:
+        return {code}
+    feed = ch.get("feed") or {}
+    codes = set(feed.get("countryCodes") or [])
+    if feed.get("countryCode"):
+        codes.add(feed["countryCode"])
+    return codes
+
+
 def _workspace_matches(ch, filters):
     query = filters.get("q") or ""
     if query:
@@ -41,7 +58,7 @@ def _workspace_matches(ch, filters):
         if needle not in haystack:
             return False
     countries = set(filters.get("countries") or [])
-    if countries and ch.get("countryCode") not in countries:
+    if countries and not (countries & channel_country_codes(ch)):
         return False
     category = filters.get("category") or "All"
     if category != "All" and ch.get("category") != category:
@@ -59,6 +76,60 @@ def _workspace_matches(ch, filters):
     return True
 
 
+def _workspace_signature(db):
+    """Cheap change marker for the persisted data that affects EPG status."""
+    row = db.execute("""
+        SELECT
+          (SELECT COUNT(*) FROM documents WHERE kind='playlist'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='playlist'),
+          (SELECT COALESCE(MAX(json_extract(body,'$.updatedAt')),'') FROM documents
+             WHERE kind='playlist'),
+          (SELECT COUNT(*) FROM documents WHERE kind='channel'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='channel'),
+          (SELECT COUNT(*) FROM documents WHERE kind='discovery'),
+          (SELECT COUNT(*) FROM schedules),
+          (SELECT COALESCE(MAX(fetched),'') FROM schedules),
+          (SELECT COALESCE(SUM(LENGTH(generation)),0) FROM epg_bulk_sources),
+          (SELECT COALESCE(MAX(successful),'') FROM epg_bulk_sources)
+    """).fetchone()
+    return (str(store.DATA), *row)
+
+
+def clear_workspace_epg_cache():
+    global _WORKSPACE_CACHE
+    with _WORKSPACE_CACHE_LOCK:
+        _WORKSPACE_CACHE = None
+
+
+def _workspace_epg_scope(db, start):
+    """Verified workspace EPG statuses with a short-lived, invalidated summary.
+
+    Schedule documents can be large. The cache stores only the small status
+    summary, never programme XML, so paging and filtering do not repeatedly
+    reassess every workspace feed or retain the full guide timeline in memory.
+    """
+    global _WORKSPACE_CACHE
+    signature = _workspace_signature(db)
+    now = time.monotonic()
+    with _WORKSPACE_CACHE_LOCK:
+        if (_WORKSPACE_CACHE and _WORKSPACE_CACHE[0] == signature
+                and _WORKSPACE_CACHE[1] > now):
+            return _WORKSPACE_CACHE[2]
+    rows = []
+    for cid in sorted(workspace_channel_ids(db)):
+        ch = channel(db, cid)
+        if not ch:
+            continue
+        assessment = assess_epg(db, ch, start)
+        if assessment.status in VERIFIED_EPG_STATUSES:
+            rows.append((ch, EpgAssessment(assessment.status, {}, assessment.provider,
+                                           assessment.fetched, assessment.key)))
+    rows.sort(key=lambda pair: (pair[0].get("name", ""), pair[0]["id"]))
+    with _WORKSPACE_CACHE_LOCK:
+        _WORKSPACE_CACHE = (signature, now + WORKSPACE_CACHE_SECONDS, rows)
+    return rows
+
+
 def workspace_epg_matches(db, filters, start=None):
     """The same current verification used by the Workspace Overview card.
 
@@ -67,20 +138,49 @@ def workspace_epg_matches(db, filters, start=None):
     drop out and newly verified ones appear without a stored counter.
     """
     start = start or engine.now()
-    matches = []
-    for cid in sorted(workspace_channel_ids(db)):
-        ch = channel(db, cid)
-        if not ch or not _workspace_matches(ch, filters):
-            continue
-        assessment = assess_epg(db, ch, start)
-        if assessment.status in VERIFIED_EPG_STATUSES:
-            matches.append((ch, assessment))
-    return matches
+    return [(ch, assessment) for ch, assessment in _workspace_epg_scope(db, start)
+            if _workspace_matches(ch, filters)]
+
+
+def workspace_epg_channel(db, ch, assessment):
+    """Selection-row projection; deliberately omits the programme timeline."""
+    feed = feed_id(ch)
+    provider = assessment.provider
+    key = assessment.key
+    config = ch.get("epgOverride") or {}
+    full_id = (schedules.identity(provider, key, feed,
+                                  config.get("customXmltvUrl", "") if provider == "custom" else "")
+               if provider and key else None)
+    provider_name = schedules.provider_name(db, provider)
+    return {
+        **ch,
+        "epgStatus": assessment.status,
+        "epgVerificationReason": None,
+        "potentialEpg": False,
+        "xmltvChannelId": feed,
+        "epgIssue": "none",
+        "scheduleDurationHours": 0,
+        "selectedEpgProviderId": full_id,
+        "epgProviders": [dict(
+            providerId=full_id or provider, providerSite=provider, providerChannelId=key,
+            providerName=provider_name, xmltvId=feed,
+            timezone=(ch.get("feed") or {}).get("timezone", "UTC"),
+            timezoneOffsetHours=(ch.get("feed") or {}).get("timezoneOffsetHours", 0),
+            coverageHours=0, matchConfidence=100, status="verified",
+            lastFetchedAt=assessment.fetched)] if provider else [],
+        "currentProgramme": None,
+        "upcomingProgramme": None,
+        "hasCurrentProgramme": False,
+        "hasUpcomingProgramme": False,
+        "scheduleStartTime": None,
+        "scheduleEndTime": None,
+    }
 
 
 def workspace_epg_query(db, filters, page=0, limit=50, sort="name_asc", start=None):
     page = max(0, page)
     limit = max(1, min(int(limit), 200))
+    start = start or engine.now()
     matches = workspace_epg_matches(db, filters, start)
     matches.sort(key=lambda pair: (pair[0].get("name", ""), pair[0]["id"]), reverse=sort == "name_desc")
     total = len(matches)
@@ -94,13 +194,11 @@ def workspace_epg_query(db, filters, page=0, limit=50, sort="name_asc", start=No
             membership.setdefault(feed, [])
             if playlist["id"] not in membership[feed]:
                 membership[feed].append(playlist["id"])
-    start = start or engine.now()
     channels = []
     for ch, assessment in selected:
-        value = with_epg(db, ch, start, assessment)
+        value = workspace_epg_channel(db, ch, assessment)
         value["playlistIds"] = membership.get(feed_id(ch), [])
         channels.append(value)
-    import math
     return {"channels": channels, "total": total, "page": page, "pageSize": limit,
             "pages": math.ceil(total / limit) if limit else 0, "more": (page + 1) * limit < total}
 

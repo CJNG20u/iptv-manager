@@ -636,11 +636,22 @@ def publish(job, deployment, playlist, pairs, start, failures):
             raise Cancelled
         count = metrics["total"]
         version = db.execute("SELECT COALESCE(MAX(version),0)+1 FROM releases WHERE deployment=?", (did,)).fetchone()[0]
+        previous = None
         if current["currentVersion"]:
-            previous = db.execute("SELECT health FROM releases WHERE deployment=? AND version=?",
-                                  (did, current["currentVersion"])).fetchone()
-            if (previous and (failures or not count["covered"] or job.get("args", {}).get("preserveGuide"))
-                    and count["covered"] < json.loads(previous[0])["coverage"]["covered"]):
+            row = db.execute("SELECT health FROM releases WHERE deployment=? AND version=?",
+                             (did, current["currentVersion"])).fetchone()
+            previous = json.loads(row[0]).get("coverage", {}) if row else None
+        if previous and (failures or not count["covered"] or job.get("args", {}).get("preserveGuide")):
+            # A synchronization or addition must never replace a working guide
+            # with empty, materially shorter, or date-incomplete programme data.
+            degraded = (
+                count["covered"] < previous.get("covered", 0)
+                or (previous.get("covered") and not count["covered"])
+                or (previous.get("allDates") and count["allDates"] < previous["allDates"])
+                or (previous.get("programmes")
+                    and count["programmes"] < max(1, previous["programmes"] // 2))
+            )
+            if degraded:
                 raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
                             playlist.get("folders", []), catalog_country_names(db))
