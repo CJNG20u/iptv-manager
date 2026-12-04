@@ -2,9 +2,10 @@ import type {
   Channel, EpgMatchingMode, EpgMatchSuggestion, Playlist, PlaylistValidationReport, StreamSource,
 } from '../types/iptv';
 
-export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch('/api/v1' + path, {
     method,
+    signal,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -44,7 +45,7 @@ export const apiClient = {
   validatePlaylist(playlist: Playlist, _channelMap: Record<string, Channel>) {
     return request<PlaylistValidationReport>(`/playlists/${id(playlist.id)}/validate`, 'POST', {});
   },
-  matchingIds(query: string) {
-    return request<{ ids: string[]; total: number }>(`/catalog/ids?${query}`);
+  matchingIds(query: string, signal?: AbortSignal) {
+    return request<{ ids: string[]; total: number }>(`/catalog/ids?${query}`, 'GET', undefined, signal);
   },
 };

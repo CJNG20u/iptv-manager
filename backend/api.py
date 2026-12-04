@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from threading import BoundedSemaphore
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -98,16 +99,34 @@ def healthz():
 
 
 def latest_discovery(db):
-    rows = db.execute("SELECT body FROM documents WHERE kind='discovery'").fetchall()
-    runs = [json.loads(row[0]) for row in rows]
-    if not runs:
-        return None
-    latest = max(runs, key=lambda run: run.get("updatedAt") or run.get("startedAt") or "")
-    return discovery_summary(latest)
+    row = db.execute(
+        "SELECT body FROM documents WHERE kind='discovery' ORDER BY "
+        "COALESCE(json_extract(body,'$.updatedAt'),json_extract(body,'$.startedAt')) DESC LIMIT 1"
+    ).fetchone()
+    return discovery_summary(json.loads(row[0])) if row else None
+
+
+def activity_snapshot(db):
+    jobs = [json.loads(row[0]) for row in db.execute("SELECT body FROM jobs ORDER BY created DESC LIMIT 150")]
+    for job in jobs:
+        job.pop("args", None)
+    logs = [dict(id=j["id"], timestamp=j.get("completedAt") or j["startedAt"],
+                 severity={"failed": "error", "completed": "success"}.get(j["status"], "info"),
+                 category={"stream_validation": "Streams", "epg_retrieval": "EPG",
+                           "deployment_refresh": "Deployment", "channel_discovery": "Discovery"}.get(j["type"], "System"),
+                 title=j["title"], message=j.get("summary") or j["detail"], relatedId=j["relatedId"])
+            for j in jobs]
+    return dict(jobs=jobs, logs=logs, discovery=latest_discovery(db))
+
+
+@app.get(API + "/activity")
+def activity():
+    with database() as db:
+        return activity_snapshot(db)
 
 
 @app.get(API + "/state")
-def state():
+def state(include_activity: bool = True):
     start = engine.now()
     with database() as db:
         playlists = collect(db, "playlist")
@@ -126,39 +145,32 @@ def state():
                 timeline = [schedules.programme(cid, schedule[slot], provider) for slot in sorted(schedule)]
                 programme_map[item["itemId"]] = timeline
                 programme_map.setdefault(cid, timeline)
-        jobs = [json.loads(row[0]) for row in db.execute("SELECT body FROM jobs ORDER BY created DESC LIMIT 150")]
-        for job in jobs:
-            job.pop("args", None)
-        logs = [dict(id=j["id"], timestamp=j.get("completedAt") or j["startedAt"],
-                     severity={"failed": "error", "completed": "success"}.get(j["status"], "info"),
-                     category={"stream_validation": "Streams", "epg_retrieval": "EPG",
-                               "deployment_refresh": "Deployment", "channel_discovery": "Discovery"}.get(j["type"], "System"),
-                     title=j["title"], message=j.get("summary") or j["detail"], relatedId=j["relatedId"])
-                for j in jobs]
         return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
                     settings={**(get(db, "settings", "user") or {}),
                               "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
-                              "authUsername": os.getenv("ADMIN_USERNAME", "admin")}, jobs=jobs, logs=logs,
+                              "authUsername": os.getenv("ADMIN_USERNAME", "admin")},
                     programmesByChannel=programme_map, catalog=get(db, "settings", "catalog"),
-                    discovery=latest_discovery(db))
+                    **(activity_snapshot(db) if include_activity else {}))
 
 
 def catalog_query(db, countries="", q="", category="All", language="All", scope="All",
                   stream_status="All", epg_status="All", resolution="All", page=0, limit=50,
-                  include_international=False):
+                  include_international=False, sort="name_asc"):
     return discovery.query(db, dict(countries=countries, q=q, category=category, language=language,
                                     scope=scope, stream_status=stream_status, epg_status=epg_status,
                                     resolution=resolution, include_international=include_international),
-                           page, limit)
+                           page, limit, sort)
 
 
 @app.get(API + "/catalog")
 def discover(countries: str = "", q: str = "", category: str = "All", language: str = "All",
              scope: str = "All", stream_status: str = "All", epg_status: str = "All",
-             resolution: str = "All", include_international: bool = False, page: int = 0):
+             resolution: str = "All", include_international: bool = False, page: int = 0,
+             sort: Literal["name_asc", "name_desc"] = "name_asc"):
     with database() as db:
         return catalog_query(db, countries, q, category, language, scope, stream_status, epg_status,
-                             resolution, max(0, min(page, 2000)), include_international=include_international)
+                             resolution, max(0, min(page, 2000)), include_international=include_international,
+                             sort=sort)
 
 
 @app.get(API + "/catalog/ids")

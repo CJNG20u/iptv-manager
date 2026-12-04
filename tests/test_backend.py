@@ -183,6 +183,29 @@ class ApiTests(unittest.TestCase):
         store.initialize()
         self.client = TestClient()
 
+    def test_activity_snapshot_is_independent_of_playlist_schedules(self):
+        ch = catalog_channel("Live.us@SD", "Live")
+        with store.database() as db:
+            store.put(db, "channel", ch)
+            store.put(db, "playlist", {"id": "live", "items": [{"itemId": "item", "channelId": ch["id"]}]})
+            job = jobs.enqueue(db, "catalog_refresh", "Refresh catalog", {})
+        full = self.client.get("/api/v1/state").json()
+        with patch.object(schedules, "selected", side_effect=AssertionError("Activity rebuilt schedules")):
+            activity = self.client.get("/api/v1/activity").json()
+        self.assertEqual(set(activity), {"jobs", "logs", "discovery"})
+        self.assertEqual(activity["jobs"][0]["id"], job["id"])
+        for key in activity:
+            self.assertEqual(full.pop(key), activity[key])
+        self.assertEqual(self.client.get("/api/v1/state?include_activity=false").json(), full)
+
+    def test_catalog_sorting_uses_feed_id_to_break_ties(self):
+        feeds = ["A.us@East", "A.us@West", "Z.us@SD"]
+        for feed in feeds:
+            self.add_catalog(catalog_channel(feed, feed.split(".")[0]))
+        for sort, expected in (("name_asc", feeds), ("name_desc", list(reversed(feeds)))):
+            result = self.client.get("/api/v1/catalog", params={"sort": sort}).json()
+            self.assertEqual([item["id"] for item in result["channels"]], expected)
+
     def test_starter_and_import_metadata(self):
         starter = self.client.post("/api/v1/import", json={"starter": True}).json()
         self.assertEqual(starter["name"], "XLab USA & Mexico")

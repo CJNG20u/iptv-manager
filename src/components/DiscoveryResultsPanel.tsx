@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,9 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react';
+import { reconcileRows } from '../services/liveRefresh';
+import { useLiveRefresh } from '../services/useLiveRefresh';
+import { usePreference } from '../services/preferences';
 import { useApp } from '../context/AppContext';
 import {
   BackgroundJob,
@@ -20,6 +23,7 @@ import {
 interface Props {
   discovery: DiscoverySummary | null;
   jobs: BackgroundJob[];
+  onLoaded: (runId: string) => void;
   onSelectAll: (ids: string[]) => void;
   onAddToPlaylist: (ids: string[]) => void;
 }
@@ -50,94 +54,118 @@ function formatDuration(ms?: number | null): string {
 export const DiscoveryResultsPanel: React.FC<Props> = ({
   discovery,
   jobs,
+  onLoaded,
   onSelectAll,
   onAddToPlaylist,
 }) => {
   const { pauseDiscovery, resumeDiscovery, fetchDiscoveryResults, cancelJob, pushToast } = useApp();
-  const [filter, setFilter] = useState<ResultFilter>('working');
-  const [page, setPage] = useState(0);
-  const [results, setResults] = useState<DiscoveryResult[]>([]);
-  const [totalResults, setTotalResults] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [filter, setFilter] = usePreference<ResultFilter>('discover:result-filter', 'working');
+  const [position, setPosition] = usePreference('discover:result-page', { runId: '', filter: '', page: 0 }, true);
+  const [snapshot, setSnapshot] = useState<{
+    key: string; results: DiscoveryResult[]; total: number; page: number; filter: ResultFilter;
+  } | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const bulkRequest = useRef<AbortController | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const runId = discovery?.runId;
+  const page = position.runId === runId && position.filter === filter ? position.page : 0;
+  const setPage = (nextPage: number) => setPosition({ runId: runId ?? '', filter, page: nextPage });
+  const activeJob = jobs.find(job => job.id === discovery?.jobId);
+  const key = runId ? JSON.stringify([runId, filter, page]) : null;
 
-  const activeJob = useMemo(
-    () => jobs.find(job => job.id === discovery?.jobId),
-    [jobs, discovery],
+  useEffect(() => {
+    if (runId && (position.runId !== runId || position.filter !== filter)) {
+      setPosition({ runId, filter, page: 0 });
+    }
+  }, [runId, filter, position.runId, position.filter, setPosition]);
+
+  // Completed checkpoints append feed results. Refresh a filtered page when its count grows.
+  const resultRevision = discovery && {
+    all: discovery.processed,
+    working: discovery.bothVerified,
+    verified_epg: discovery.verifiedEpg,
+    verified_stream: discovery.workingStreams,
+    failed: discovery.failedStreams,
+    missing: discovery.missingEpg,
+    untested: discovery.processed,
+  }[filter];
+  useLiveRefresh(key, String(resultRevision ?? 0), 0,
+    async (requestKey, signal) => {
+      const [run, resultFilter, resultPage] = JSON.parse(requestKey) as [string, ResultFilter, number];
+      return {
+        ...await fetchDiscoveryResults(run, resultFilter, resultPage, 100, false, signal),
+        key: requestKey, page: resultPage, filter: resultFilter,
+      };
+    },
+    value => {
+      const lastPage = Math.max(0, Math.ceil(value.total / 100) - 1);
+      if (value.page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
+      onLoaded(value.runId);
+      setError('');
+      setSnapshot(previous => {
+        const results = reconcileRows(previous?.results ?? [], value.results);
+        return previous?.key === value.key && previous.results === results && previous.total === value.total
+          ? previous : { ...value, results };
+      });
+    },
+    failure => setError(failure instanceof Error ? failure.message : String(failure)),
   );
 
-  useEffect(() => {
-    setPage(0);
-    setSelected(new Set());
-  }, [discovery?.runId, filter]);
-
-  useEffect(() => {
-    if (!discovery?.runId) return;
-    let current = true;
-    const load = () => {
-      setLoading(true);
-      fetchDiscoveryResults(discovery.runId, filter, page, 100)
-        .then(response => {
-          if (!current) return;
-          setResults(response.results);
-          setTotalResults(response.total);
-        })
-        .catch(() => {
-          if (current) {
-            setResults([]);
-            setTotalResults(0);
-          }
-        })
-        .finally(() => {
-          if (current) setLoading(false);
-        });
-    };
-    load();
-    const interval = window.setInterval(load, 5000);
+  useLayoutEffect(() => {
+    setBusy(false);
     return () => {
-      current = false;
-      window.clearInterval(interval);
+      bulkRequest.current?.abort();
+      bulkRequest.current = null;
     };
-  }, [discovery?.runId, discovery?.processed, discovery?.updatedAt, filter, page, fetchDiscoveryResults]);
+  }, [key]);
 
-  if (!discovery?.runId) return null;
-
-  const toggle = (id: string) => {
+  const toggle = useCallback((id: string) => {
     setSelected(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
-  const selectAllFiltered = async () => {
-    if (!discovery?.runId) return;
-    setLoading(true);
-    try {
-      const response = await fetchDiscoveryResults(discovery.runId, filter, 0, 50, true);
-      const ids = response.results.map(result => result.id);
-      setSelected(new Set(ids));
-      onSelectAll(ids);
-      pushToast(`Selected ${ids.length} ${FILTER_LABELS[filter]}`, 'success');
-    } catch (error) {
-      pushToast('Could not select results', 'error', error instanceof Error ? error.message : String(error));
-    } finally {
-      setLoading(false);
-    }
-  };
+  if (!discovery?.runId) return null;
 
-  const addFilteredToPlaylist = async () => {
-    if (!discovery?.runId) return;
-    setLoading(true);
+  const results = snapshot?.results ?? [];
+  const totalResults = snapshot?.total ?? 0;
+  const loading = !snapshot && !error;
+  const changingView = snapshot?.key !== key;
+  const displayedPage = snapshot?.page ?? page;
+
+  const applyToFiltered = async (action: 'select' | 'add') => {
+    if (bulkRequest.current || !runId) return;
+    const controller = new AbortController();
+    bulkRequest.current = controller;
+    setBusy(true);
     try {
-      const response = await fetchDiscoveryResults(discovery.runId, filter, 0, 50, true);
+      const response = await fetchDiscoveryResults(runId, filter, 0, 50, true, controller.signal);
+      if (controller.signal.aborted) return;
       const ids = response.results.map(result => result.id);
-      onAddToPlaylist(ids);
+      if (action === 'add') {
+        onAddToPlaylist(ids);
+      } else {
+        setSelected(new Set(ids));
+        onSelectAll(ids);
+        pushToast(`Selected ${ids.length} ${FILTER_LABELS[filter]}`, 'success');
+      }
     } catch (error) {
-      pushToast('Could not add results', 'error', error instanceof Error ? error.message : String(error));
+      if (!controller.signal.aborted) {
+        pushToast(action === 'add' ? 'Could not add results' : 'Could not select results',
+          'error', error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setLoading(false);
+      if (bulkRequest.current === controller) {
+        bulkRequest.current = null;
+        setBusy(false);
+      }
     }
   };
 
@@ -284,8 +312,8 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
         <div className="flex-1" />
         <button
           type="button"
-          onClick={selectAllFiltered}
-          disabled={loading || totalResults === 0}
+          onClick={() => void applyToFiltered('select')}
+          disabled={busy || changingView || totalResults === 0}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830] disabled:opacity-40"
         >
           <Filter className="w-3.5 h-3.5" />
@@ -293,8 +321,8 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
         </button>
         <button
           type="button"
-          onClick={addFilteredToPlaylist}
-          disabled={loading || totalResults === 0}
+          onClick={() => void applyToFiltered('add')}
+          disabled={busy || changingView || totalResults === 0}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
         >
           <ListPlus className="w-3.5 h-3.5" />
@@ -308,87 +336,28 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
         </div>
       ) : results.length === 0 ? (
         <div className="px-5 py-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-          No {FILTER_LABELS[filter]} yet.
+          {!snapshot && error ? error : `No ${FILTER_LABELS[snapshot?.filter ?? filter]} yet.`}
         </div>
       ) : (
-        <div className="divide-y divide-neutral-200 dark:divide-[#242930]">
-          {results.map(result => {
-            const isSelected = selected.has(result.id);
-            return (
-              <div
-                key={result.id}
-                className={`px-5 py-3 flex items-center gap-3 ${
-                  isSelected ? 'bg-emerald-500/5' : 'hover:bg-neutral-50 dark:hover:bg-[#1B1F24]'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={isSelected}
-                  onChange={() => toggle(result.id)}
-                  className="w-4 h-4 rounded accent-emerald-600"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <p className="text-sm font-medium text-neutral-900 dark:text-neutral-100 truncate">
-                      {result.name}
-                    </p>
-                    <span className="text-xs text-neutral-400 dark:text-neutral-500">
-                      {result.countryFlag} {result.countryCode}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                    {result.id} · {result.category}
-                  </p>
-                </div>
-                <div className="flex items-center gap-3 text-xs whitespace-nowrap">
-                  {result.streamVerified ? (
-                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Stream
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-400">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      {result.streamStatus}
-                    </span>
-                  )}
-                  {result.epgVerified ? (
-                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      EPG
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      No EPG
-                    </span>
-                  )}
-                  {result.bothVerified && (
-                    <span className="text-emerald-700 dark:text-emerald-400">Verified</span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        <ResultRows results={results} selected={selected} toggle={toggle} />
       )}
 
       {pageCount > 1 && (
         <div className="px-5 py-3 border-t border-neutral-200 dark:border-[#242930] flex items-center justify-between text-xs">
           <button
             type="button"
-            disabled={page === 0}
+            disabled={changingView || page === 0}
             onClick={() => setPage(page - 1)}
             className="px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-600 dark:text-neutral-400 disabled:opacity-40"
           >
             Previous
           </button>
           <span>
-            Page {page + 1} of {pageCount}
+            Page {displayedPage + 1} of {pageCount}
           </span>
           <button
             type="button"
-            disabled={(page + 1) * 100 >= totalResults}
+            disabled={changingView || (page + 1) * 100 >= totalResults}
             onClick={() => setPage(page + 1)}
             className="px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-600 dark:text-neutral-400 disabled:opacity-40"
           >
@@ -399,3 +368,73 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
     </section>
   );
 };
+
+
+const ResultRows = React.memo(function ResultRows({ results, selected, toggle }: {
+  results: DiscoveryResult[];
+  selected: Set<string>;
+  toggle: (id: string) => void;
+}) {
+  return (
+    <div className="divide-y divide-neutral-200 dark:divide-[#242930]">
+      {results.map(result => {
+        const isSelected = selected.has(result.id);
+        return (
+          <div
+            key={result.id}
+            className={`px-5 py-3 flex items-center gap-3 ${
+              isSelected ? 'bg-emerald-500/5' : 'hover:bg-neutral-50 dark:hover:bg-[#1B1F24]'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={() => toggle(result.id)}
+              className="w-4 h-4 rounded accent-emerald-600"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <p className="text-sm font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                  {result.name}
+                </p>
+                <span className="text-xs text-neutral-400 dark:text-neutral-500">
+                  {result.countryFlag} {result.countryCode}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                {result.id} · {result.category}
+              </p>
+            </div>
+            <div className="flex items-center gap-3 text-xs whitespace-nowrap">
+              {result.streamVerified ? (
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Stream
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-400">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  {result.streamStatus}
+                </span>
+              )}
+              {result.epgVerified ? (
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  EPG
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  No EPG
+                </span>
+              )}
+              {result.bothVerified && (
+                <span className="text-emerald-700 dark:text-emerald-400">Verified</span>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+});

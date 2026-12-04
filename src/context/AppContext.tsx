@@ -8,6 +8,9 @@ import React, {
   useState,
 } from 'react';
 import { apiClient, request } from '../services/apiClient';
+import { createRefreshQueue, retainEqual } from '../services/liveRefresh';
+import { useLiveRefresh } from '../services/useLiveRefresh';
+import { usePreference } from '../services/preferences';
 import { slugify } from '../services/playlistSerializer';
 import { resolvePlaylistItemEpgConfig } from '../services/smartEpgMatcher';
 import type { CountryInfo } from '../types/iptv';
@@ -70,6 +73,7 @@ interface AppContextValue {
   deployments: Deployment[];
   jobs: BackgroundJob[];
   discovery: DiscoverySummary | null;
+  activityReady: boolean;
   logs: ActivityLogEntry[];
   settings: AppSettings;
   toasts: ToastMessage[];
@@ -137,7 +141,7 @@ interface AppContextValue {
   runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[], batchSize?: number, exhaustive?: boolean) => string;
   pauseDiscovery: (runId: string) => void;
   resumeDiscovery: (runId: string) => void;
-  fetchDiscoveryResults: (runId: string, filter: string, page?: number, pageSize?: number, selectAll?: boolean) =>
+  fetchDiscoveryResults: (runId: string, filter: string, page?: number, pageSize?: number, selectAll?: boolean, signal?: AbortSignal) =>
     Promise<{ runId: string; filter: string; total: number; results: DiscoveryResult[]; page?: number; pageSize?: number }>;
   cancelJob: (jobId: string) => void;
   cancelAllSearches: () => void;
@@ -190,7 +194,7 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [activePage, setActivePage] = useState<PageId>('dashboard');
+  const [activePage, setActivePage] = usePreference<PageId>('active-page', 'dashboard', true);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [deployWizardPlaylistId, setDeployWizardPlaylistId] = useState<string | null>(null);
   const [logFilterRelatedId, setLogFilterRelatedId] = useState<string | null>(null);
@@ -214,14 +218,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     playlists: Playlist[];
     deployments: Deployment[];
     settings: Partial<AppSettings>;
-    jobs: BackgroundJob[];
-    logs: ActivityLogEntry[];
     programmesByChannel: Record<string, EpgProgramme[]>;
     catalog?: { countries: CountryInfo[]; categories: {name: string}[]; languages: {name: string}[] };
-    discovery?: DiscoverySummary | null;
   };
   const [server, setServer] = useState<ServerState>({
-    channels: [], playlists: [], deployments: [], settings: {}, jobs: [], logs: [], programmesByChannel: {},
+    channels: [], playlists: [], deployments: [], settings: {}, programmesByChannel: {},
   });
   const [discovered, setDiscovered] = useState<Record<string, Channel>>({});
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -229,7 +230,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const mutationCount = useRef(0);
   const stateRef = useRef(server);
   stateRef.current = server;
-  const loadNumber = useRef(0);
+  const [activity, setActivity] = useState<{
+    jobs: BackgroundJob[]; logs: ActivityLogEntry[]; discovery: DiscoverySummary | null;
+  }>({ jobs: [], logs: [], discovery: null });
+  const [activityReady, setActivityReady] = useState(false);
+  const [activityRevision, setActivityRevision] = useState(0);
   const dismissedLogs = useRef(new Set<string>());
   const channelMap = useMemo(() => ({
     ...discovered, ...Object.fromEntries(server.channels.map(channel => [channel.id, channel])),
@@ -246,27 +251,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const dismissToast = (id: string) => setToasts(prev => prev.filter(toast => toast.id !== id));
   const report = useCallback((error: unknown) =>
     pushToast('Request failed', 'error', error instanceof Error ? error.message : String(error)), [pushToast]);
-  const refresh = useCallback(async () => {
-    const sequence = ++loadNumber.current;
-    const value = await request<ServerState>('/state');
-    if (sequence === loadNumber.current && mutationCount.current === 0) {
-      stateRef.current = value;
-      setServer(value);
-    }
-  }, []);
-  useEffect(() => {
+  const [snapshot] = useState(() => {
     let errorShown = false;
-    const poll = () => {
-      if (mutationCount.current) return;
-      void refresh().then(() => { errorShown = false; }).catch(error => {
+    return createRefreshQueue(
+      async signal => {
+        if (mutationCount.current) return;
+        const value = await request<ServerState>('/state?include_activity=false', 'GET', undefined, signal);
+        errorShown = false;
+        return value;
+      },
+      value => {
+        if (!value || mutationCount.current) return;
+        const previous = stateRef.current;
+        const next = {
+          channels: retainEqual(previous.channels, value.channels),
+          playlists: retainEqual(previous.playlists, value.playlists),
+          deployments: retainEqual(previous.deployments, value.deployments),
+          settings: retainEqual(previous.settings, value.settings),
+          programmesByChannel: retainEqual(previous.programmesByChannel, value.programmesByChannel),
+          catalog: retainEqual(previous.catalog, value.catalog),
+        };
+        if ((Object.keys(next) as (keyof ServerState)[]).some(key => next[key] !== previous[key])) {
+          stateRef.current = next;
+          setServer(next);
+        }
+      },
+      error => {
         if (!errorShown) report(error);
         errorShown = true;
+      },
+    );
+  });
+  const refresh = snapshot.refresh;
+  const jobsActive = activity.jobs.some(job => job.status === 'running' || job.status === 'queued');
+  const terminalJobs = activity.jobs.filter(job => job.completedAt).map(job => job.id).join(',');
+  useLiveRefresh('activity', String(activityRevision), jobsActive ? 5000 : 20000,
+    (key, signal) => request<typeof activity>(`/${key}`, 'GET', undefined, signal),
+    value => {
+      setActivityReady(true);
+      setActivity(previous => {
+        const jobs = retainEqual(previous.jobs, value.jobs);
+        const logs = retainEqual(previous.logs, value.logs);
+        const discovery = retainEqual(previous.discovery, value.discovery);
+        return jobs === previous.jobs && logs === previous.logs && discovery === previous.discovery
+          ? previous : { jobs, logs, discovery };
       });
+    },
+    () => { /* Retain activity and retry on the next tick. */ },
+  );
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      await refresh();
+      if (active) timer = window.setTimeout(poll, 60000);
     };
-    poll();
-    const timer = window.setInterval(poll, 5000);
-    return () => window.clearInterval(timer);
-  }, [refresh, report]);
+    void poll();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [refresh, terminalJobs]);
+  useEffect(() => () => snapshot.cancel(), [snapshot]);
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
     const apply = () => document.documentElement.classList.toggle('dark',
@@ -278,27 +324,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   function mutate(work: () => Promise<unknown>) {
     mutationCount.current++;
+    snapshot.cancel();
     pending.current = pending.current.then(async () => {
       try { await work(); }
       catch (error) { report(error); }
       finally { mutationCount.current--; }
-      if (!mutationCount.current) await refresh().catch(report);
+      if (!mutationCount.current) {
+        setActivityRevision(previous => previous + 1);
+        await refresh();
+      }
     });
   }
 
   const [detailProgrammes, setDetailProgrammes] = useState<Record<string, EpgProgramme[]>>({});
-  const lastEpgJob = server.jobs.find(job => job.type === 'epg_retrieval' && job.status === 'completed')?.id;
+  const lastEpgJob = activity.jobs.find(job => job.type === 'epg_retrieval' && job.status === 'completed')?.id;
   useEffect(() => {
     if (!detailChannelId) return;
-    let active = true;
-    request<{ channel: Channel; programmes: EpgProgramme[] }>(`/channels/${encodeURIComponent(detailChannelId)}`)
-      .then(({ channel, programmes }) => {
-        if (!active) return;
-        setDetailProgrammes({ [detailChannelId]: programmes });
-        setDiscovered(prev => ({ ...prev, [channel.id]: channel }));
-      })
-      .catch(report);
-    return () => { active = false; };
+    const controller = new AbortController();
+    request<{ channel: Channel; programmes: EpgProgramme[] }>(
+      `/channels/${encodeURIComponent(detailChannelId)}`, 'GET', undefined, controller.signal,
+    ).then(({ channel, programmes }) => {
+      if (controller.signal.aborted) return;
+      setDetailProgrammes(previous => retainEqual(previous, { [detailChannelId]: programmes }));
+      setDiscovered(prev => ({ ...prev, [channel.id]: channel }));
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error);
+    });
+    return () => controller.abort();
   }, [detailChannelId, lastEpgJob, report]);
 
   const rememberChannels = useCallback((list: Channel[]) => {
@@ -308,8 +360,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (severity === 'error') pushToast(title, 'error', message);
   };
   const clearLogs = () => {
-    dismissedLogs.current = new Set(server.logs.map(log => log.id));
-    setServer(prev => ({ ...prev, logs: [] }));
+    dismissedLogs.current = new Set(activity.logs.map(log => log.id));
+    setActivity(prev => ({ ...prev, logs: [] }));
   };
   const makeId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4)),
     value => value.toString(16).padStart(8, '0')).join('');
@@ -417,19 +469,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return dep;
   };
 
+  const fetchDiscoveryResults: AppContextValue['fetchDiscoveryResults'] = useCallback(
+    (runId, filter, page = 0, pageSize = 50, selectAll = false, signal) =>
+      request(`/discovery/${encodeURIComponent(runId)}/results`, 'POST', {
+        filter, page, pageSize, all: selectAll,
+      }, signal), []);
+  const programmesByChannel = useMemo(() => ({ ...server.programmesByChannel, ...detailProgrammes }),
+    [server.programmesByChannel, detailProgrammes]);
   const value: AppContextValue = {
     activePage, setActivePage, selectedPlaylistId, setSelectedPlaylistId, deployWizardPlaylistId,
     openDeployWizardForPlaylist: id => { setDeployWizardPlaylistId(id); if (id) setActivePage('deployments'); },
     logFilterRelatedId, openLogsForRelated: id => { setLogFilterRelatedId(id); setActivePage('logs'); },
     detailChannelId, openChannelDetails: setDetailChannelId, smartMatchTarget,
     openSmartEpgMatcher: setSmartMatchTarget,
-    channels, channelMap, programmesByChannel: { ...server.programmesByChannel, ...detailProgrammes }, playlists: server.playlists,
+    channels, channelMap, programmesByChannel, playlists: server.playlists,
     countries: server.catalog?.countries ?? [],
     catalogCategories: (server.catalog?.categories ?? []).map(c => c.name),
     catalogLanguages: (server.catalog?.languages ?? []).map(l => l.name),
-    rememberChannels, deployments: server.deployments, jobs: server.jobs,
-    discovery: server.discovery ?? null,
-    logs: server.logs.filter(log => !dismissedLogs.current.has(log.id)),
+    rememberChannels, deployments: server.deployments, jobs: activity.jobs,
+    discovery: activity.discovery, activityReady,
+    logs: activity.logs.filter(log => !dismissedLogs.current.has(log.id)),
     settings, toasts, pushToast, dismissToast, addLog, clearLogs, testChannelStream, findChannelEpg,
     selectChannelStream: (cid, sid) => setChannel(cid, { selectedStreamId: sid }),
     selectChannelEpgProvider: (cid, sid) => mutate(async () => {
@@ -482,10 +541,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       request(`/discovery/${encodeURIComponent(runId)}/pause`, 'POST', {})),
     resumeDiscovery: runId => mutate(() =>
       request(`/discovery/${encodeURIComponent(runId)}/resume`, 'POST', {})),
-    fetchDiscoveryResults: (runId, filter, page = 0, pageSize = 50, selectAll = false) =>
-      request(`/discovery/${encodeURIComponent(runId)}/results`, 'POST', {
-        filter, page, pageSize, all: selectAll,
-      }),
+    fetchDiscoveryResults,
     cancelJob: id => mutate(async () => {
       await request(`/jobs/${encodeURIComponent(id)}`, 'DELETE', {});
       pushToast('Job cancelled', 'info');

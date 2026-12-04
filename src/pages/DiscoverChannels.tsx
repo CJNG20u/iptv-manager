@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarSearch,
   Check,
@@ -30,6 +30,10 @@ import {
 import { useApp } from '../context/AppContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DiscoveryResultsPanel } from '../components/DiscoveryResultsPanel';
+import { usePreference } from '../services/preferences';
+import { reconcileRows } from '../services/liveRefresh';
+import { useLiveRefresh } from '../services/useLiveRefresh';
+import { useDiscoveryScroll } from '../services/useDiscoveryScroll';
 import { getChannelCurrentAndNext } from '../services/programmes';
 import { apiClient, request } from '../services/apiClient';
 import {
@@ -61,7 +65,7 @@ export const DiscoverChannels: React.FC = () => {
     pauseDiscovery,
     resumeDiscovery,
     fetchDiscoveryResults,
-    discovery,
+    discovery, activityReady,
     cancelJob,
     setSelectedPlaylistId,
     setActivePage,
@@ -70,20 +74,22 @@ export const DiscoverChannels: React.FC = () => {
   } = useApp();
 
   // Filter states
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCountries, setSelectedCountries] = useState<string[]>([]);
+  const [sort, setSort] = usePreference<'name_asc' | 'name_desc'>('discover:sort', 'name_asc');
+  const [searchQuery, setSearchQuery] = usePreference('discover:search', '');
+  const [selectedCountries, setSelectedCountries] = usePreference<string[]>('discover:countries', []);
   const [countryDropdownOpen, setCountryDropdownOpen] = useState(false);
   const [countrySearch, setCountrySearch] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<'All' | ChannelCategory>('All');
-  const [selectedLanguage, setSelectedLanguage] = useState<string>('All');
-  const [selectedResolution, setSelectedResolution] = useState<'All' | StreamResolution>('All');
-  const [selectedEpgFilter, setSelectedEpgFilter] = useState<'All' | 'potential' | 'has_epg' | EpgStatus>('All');
-  const [selectedStreamFilter, setSelectedStreamFilter] = useState<'All' | 'available' | StreamStatus>('All');
-  const [selectedScope, setSelectedScope] = useState<'All' | ChannelScope>('All');
-  const [includeInternational, setIncludeInternational] = useState(settings.includeInternationalFeeds);
-  const [batchSize, setBatchSize] = useState<25 | 50 | 100>(50);
-  const [exhaustiveDiscovery, setExhaustiveDiscovery] = useState(false);
-  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const [selectedCategory, setSelectedCategory] = usePreference<'All' | ChannelCategory>('discover:category', 'All');
+  const [selectedLanguage, setSelectedLanguage] = usePreference<string>('discover:language', 'All');
+  const [selectedResolution, setSelectedResolution] = usePreference<'All' | StreamResolution>('discover:resolution', 'All');
+  const [selectedEpgFilter, setSelectedEpgFilter] = usePreference<'All' | 'potential' | 'has_epg' | EpgStatus>('discover:epg', 'All');
+  const [selectedStreamFilter, setSelectedStreamFilter] = usePreference<'All' | 'available' | StreamStatus>('discover:stream', 'All');
+  const [selectedScope, setSelectedScope] = usePreference<'All' | ChannelScope>('discover:scope', 'All');
+  const [internationalPreference, setIncludeInternational] = usePreference<boolean | null>('discover:international', null);
+  const includeInternational = internationalPreference ?? settings.includeInternationalFeeds;
+  const [batchSize, setBatchSize] = usePreference<25 | 50 | 100>('discover:batch-size', 50);
+  const [exhaustiveDiscovery, setExhaustiveDiscovery] = usePreference('discover:exhaustive', false);
+  const [viewMode, setViewMode] = usePreference<'table' | 'grid'>('discover:view', 'table');
 
   // Selection & modals
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -99,12 +105,12 @@ export const DiscoverChannels: React.FC = () => {
 
   const countryBtnRef = useRef<HTMLDivElement | null>(null);
 
-  const [channels, setChannels] = useState<Channel[]>([]);
-  const [total, setTotal] = useState(0);
-  const [more, setMore] = useState(false);
-  const [page, setPage] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [catalog, setCatalog] = useState<{
+    channels: Channel[]; total: number; more: boolean; key: string; page: number;
+  } | null>(null);
+  const [catalogPosition, setCatalogPosition] = usePreference('discover:catalog-page', { query: '', page: 0 }, true);
   const [selectAllLoading, setSelectAllLoading] = useState(false);
+  const selectAllRequest = useRef<AbortController | null>(null);
   const [loadError, setLoadError] = useState('');
   const [preparingDiscoverySearch, setPreparingDiscoverySearch] = useState(false);
   const [pendingSearch, setPendingSearch] = useState<{
@@ -117,34 +123,57 @@ export const DiscoverChannels: React.FC = () => {
     q: searchQuery.trim(), countries: selectedCountries.join(','), category: selectedCategory,
     language: selectedLanguage, resolution: selectedResolution, scope: selectedScope,
     stream_status: selectedStreamFilter, epg_status: selectedEpgFilter,
-    include_international: String(includeInternational),
+    include_international: String(includeInternational), sort,
   }).toString();
-  const completedJobs = jobs.filter(j => j.status === 'completed').map(j => j.id).join(',');
-  useEffect(() => setPage(0), [query]);
+  const page = catalogPosition.query === query ? catalogPosition.page : 0;
+  const setPage = (nextPage: number) => setCatalogPosition({ query, page: nextPage });
   useEffect(() => {
-    let current = true;
-    setLoading(true);
-    setLoadError('');
-    request<{ channels: Channel[]; more: boolean; total: number }>(`/catalog?${query}&page=${page}`)
-      .then(result => {
-        if (!current) return;
-        setChannels(result.channels);
-        setMore(result.more);
-        setTotal(result.total ?? result.channels.length);
-        rememberChannels(result.channels);
-      })
-      .catch(error => { if (current) { setChannels([]); setTotal(0); setLoadError(error.message); } })
-      .finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
-  }, [query, page, completedJobs, rememberChannels]);
+    if (catalogPosition.query !== query) setCatalogPosition({ query, page: 0 });
+  }, [catalogPosition.query, query, setCatalogPosition]);
+
+  const completedJobs = jobs.filter(job => job.completedAt).map(job => job.id).join(',');
+  const catalogKey = `${query}&page=${page}`;
+  const updatingCatalog = jobs.some(job => job.status === 'running' || job.status === 'queued');
+  const refreshCatalogPage = useLiveRefresh(catalogKey, completedJobs, updatingCatalog ? 20000 : 60000,
+    async (key, signal) => ({
+      ...await request<{ channels: Channel[]; more: boolean; total: number }>(`/catalog?${key}`, 'GET', undefined, signal),
+      key, page: Number(new URLSearchParams(key).get('page')),
+    }),
+    result => {
+      const nextPage = Math.max(0, Math.ceil(result.total / 50) - 1);
+      if (result.page > nextPage) {
+        setPage(nextPage);
+        return;
+      }
+      setCatalog(previous => {
+        const channels = reconcileRows(previous?.channels ?? [], result.channels);
+        return previous?.channels === channels && previous.total === result.total &&
+          previous.more === result.more && previous.key === result.key ? previous : { ...result, channels };
+      });
+      setLoadError('');
+    },
+    error => setLoadError(error instanceof Error ? error.message : String(error)),
+  );
+  useEffect(() => {
+    if (catalog) rememberChannels(catalog.channels);
+  }, [catalog?.channels, rememberChannels]);
+  const channels = catalog?.channels ?? [];
+  const total = catalog?.total ?? 0;
+  const more = catalog?.more ?? false;
+  const loading = !catalog && !loadError;
+  const catalogPending = catalog?.key !== catalogKey;
+  const selectDiscoveryResults = useCallback((ids: string[]) => setSelectedIds(new Set(ids)), []);
+  const [loadedRun, setLoadedRun] = useState<string | null>(null);
+  useDiscoveryScroll(Boolean(catalog && activityReady && (!discovery || loadedRun === discovery.runId)));
 
   const filteredCountries = COUNTRIES.filter(c =>
     `${c.name} ${c.code}`.toLowerCase().includes(countrySearch.trim().toLowerCase()));
   const countryChannelCounts: Record<string, number> = {};
   for (const ch of channels) countryChannelCounts[ch.countryCode] = (countryChannelCounts[ch.countryCode] || 0) + 1;
   const filteredChannels = channels;
-  const pageStart = total === 0 ? 0 : page * 50 + 1;
-  const pageEnd = page * 50 + filteredChannels.length;
+  const displayedPage = catalog?.page ?? page;
+  const pageStart = total === 0 ? 0 : displayedPage * 50 + 1;
+  const pageEnd = displayedPage * 50 + filteredChannels.length;
   const activeFilters = {
     q: searchQuery.trim(), countries: selectedCountries, category: selectedCategory,
     language: selectedLanguage, resolution: selectedResolution, scope: selectedScope,
@@ -206,16 +235,33 @@ export const DiscoverChannels: React.FC = () => {
     });
   };
 
+  useLayoutEffect(() => {
+    setSelectAllLoading(false);
+    return () => {
+      selectAllRequest.current?.abort();
+      selectAllRequest.current = null;
+    };
+  }, [query]);
+
   const handleSelectAllMatching = async () => {
+    if (selectAllRequest.current) return;
+    const controller = new AbortController();
+    selectAllRequest.current = controller;
     setSelectAllLoading(true);
     try {
-      const result = await apiClient.matchingIds(query);
+      const result = await apiClient.matchingIds(query, controller.signal);
+      if (controller.signal.aborted) return;
       setSelectedIds(new Set(result.ids));
       pushToast(`Selected all ${result.ids.length} matching feeds`, 'success');
     } catch (error) {
-      pushToast('Could not select matching feeds', 'error', error instanceof Error ? error.message : String(error));
+      if (!controller.signal.aborted) {
+        pushToast('Could not select matching feeds', 'error', error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setSelectAllLoading(false);
+      if (selectAllRequest.current === controller) {
+        selectAllRequest.current = null;
+        setSelectAllLoading(false);
+      }
     }
   };
 
@@ -348,8 +394,7 @@ export const DiscoverChannels: React.FC = () => {
   const handleSingleTestStream = async (ch: Channel) => {
     setTestingChannelId(ch.id);
     await testChannelStream(ch.id);
-    const result = await request<{ channels: Channel[] }>(`/catalog?${query}&page=${page}`).catch(() => null);
-    if (result) setChannels(result.channels);
+    await refreshCatalogPage();
     setTestingChannelId(null);
   };
 
@@ -483,8 +528,9 @@ export const DiscoverChannels: React.FC = () => {
       <DiscoveryResultsPanel
         discovery={discovery}
         jobs={jobs}
-        onSelectAll={ids => setSelectedIds(new Set(ids))}
-        onAddToPlaylist={ids => setAddModalChannelIds(ids)}
+        onLoaded={setLoadedRun}
+        onSelectAll={selectDiscoveryResults}
+        onAddToPlaylist={setAddModalChannelIds}
       />
 
       {/* Filter Panel */}
@@ -807,15 +853,15 @@ export const DiscoverChannels: React.FC = () => {
           <button
             type="button"
             onClick={handleSelectAllMatching}
-            disabled={selectAllLoading || total === 0}
+            disabled={selectAllLoading || catalogPending || total === 0}
             className="font-medium text-emerald-700 dark:text-emerald-400 hover:underline disabled:opacity-50 whitespace-nowrap"
           >
             {selectAllLoading ? 'Loading matching feeds…' : `Select all ${total} matching results`}
           </button>
           <span className="text-neutral-300 dark:text-neutral-700">·</span>
           <span className="tabular-nums">
-            {loading ? 'Loading catalog…' : loadError ||
-              (total > 0 ? `Showing ${pageStart}–${pageEnd} of ${total} feeds · Page ${page + 1}` : 'No matching feeds')}
+            {loading ? 'Loading catalog…' : (!catalog && loadError) ||
+              (total > 0 ? `Showing ${pageStart}–${pageEnd} of ${total} feeds · Page ${displayedPage + 1}` : 'No matching feeds')}
           </span>
         </div>
 
@@ -857,11 +903,20 @@ export const DiscoverChannels: React.FC = () => {
           </span>
         </div>
         <div className="flex items-center gap-3">
-          <button disabled={page === 0 || loading} onClick={() => setPage(page - 1)}>Previous</button>
-          <button disabled={!more || loading} onClick={() => setPage(page + 1)}>Next</button>
+          <select
+            aria-label="Sort channels"
+            value={sort}
+            onChange={event => setSort(event.target.value as typeof sort)}
+            className="rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] px-2 py-1"
+          >
+            <option value="name_asc">Name A–Z</option>
+            <option value="name_desc">Name Z–A</option>
+          </select>
+          <button disabled={page === 0 || catalogPending} onClick={() => setPage(page - 1)}>Previous</button>
+          <button disabled={!more || catalogPending} onClick={() => setPage(page + 1)}>Next</button>
         </div>
       </div>
-      {filteredChannels.length === 0 ? (
+      {!catalog ? null : filteredChannels.length === 0 ? (
         <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
           <p className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
             No channels match your filters

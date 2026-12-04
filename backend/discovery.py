@@ -163,11 +163,12 @@ def _where(db, filters):
     return " AND ".join(clauses), values, f
 
 
-def _rows(db, filters, limit=None, offset=0):
+def _rows(db, filters, limit=None, offset=0, sort="name_asc"):
     where, values, f = _where(db, filters)
+    order = "c.name DESC,c.id DESC" if sort == "name_desc" else "c.name,c.id"
     sql = ("SELECT c.body, COALESCE(d.body,c.body) FROM catalog c "
            "LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id WHERE " + where +
-           " ORDER BY c.name,c.id")
+           " ORDER BY " + order)
     if limit is not None:
         sql += " LIMIT ? OFFSET ?"
         values = [*values, limit, offset]
@@ -195,11 +196,11 @@ def _ids(db, filters):
         "WHERE " + where + " ORDER BY c.name,c.id", values)]
 
 
-def query(db, filters, page=0, limit=50):
+def query(db, filters, page=0, limit=50, sort="name_asc"):
     page = max(0, page)
     f = normalise(filters)
     total = _count(db, f)
-    rows, values, _ = _rows(db, f, limit, page * limit)
+    rows, values, _ = _rows(db, f, limit, page * limit, sort)
     start = engine.now()
     channels = [with_epg(db, _load(row), start) for row in rows]
     pages = math.ceil(total / limit) if limit else 0
