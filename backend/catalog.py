@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .network import download
 from .store import database, put, timestamp
+from . import cancellation
 
 BASE = "https://iptv-org.github.io/api/"
 RESOLUTIONS = {"4K", "1080p", "720p", "576i", "480p"}
@@ -77,9 +78,12 @@ def make_channel(cid, name, sources, **metadata):
                 scheduleDurationHours=0, provenance="verified_backend")
 
 
-def refresh():
-    data = {name: json.loads(download(f"{BASE}{name}.json"))
-            for name in ("channels", "feeds", "streams", "categories", "countries", "languages", "logos", "regions")}
+def refresh(cancelled=None):
+    data = {}
+    for name in ("channels", "feeds", "streams", "categories", "countries", "languages", "logos", "regions"):
+        cancellation.check(cancelled)
+        data[name] = json.loads(download(f"{BASE}{name}.json"))
+    cancellation.check(cancelled)
     countries = {row["code"]: row for row in data["countries"]}
     languages = {row["code"]: row["name"] for row in data["languages"]}
     categories = {row["id"]: row["name"] for row in data["categories"]}
@@ -120,6 +124,7 @@ def refresh():
         value["categories"] = [categories[c] for c in item["categories"] if c in categories]
         rows.append((value["id"], code, value["name"], ",".join(feed_codes),
                       int(not feed_codes), json.dumps(value)))
+    cancellation.check(cancelled)
     with database() as db:
         db.execute("DELETE FROM catalog")
         db.executemany("INSERT INTO catalog (id,country,name,feed_countries,feed_international,body) "

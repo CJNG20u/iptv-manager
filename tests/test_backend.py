@@ -13,7 +13,7 @@ from xml.etree import ElementTree as ET
 from defusedxml.common import EntitiesForbidden
 from httpx import ASGITransport, AsyncClient
 
-from backend import engine, jobs, schedules, store
+from backend import cancellation, engine, jobs, schedules, store
 from backend.api import app
 from backend.catalog import broadcast_countries, make_channel, stream
 from backend.network import FetchError, endpoint
@@ -82,6 +82,28 @@ class ScheduleTests(unittest.TestCase):
                          ["PT", "MZ", "AO", "CV"])
         self.assertEqual(broadcast_countries(["r/EU", "r/AMER"], valid), [])
 
+    def test_active_provider_subprocess_can_be_cancelled(self):
+        class Running:
+            args = ["node", "grab.ts"]
+            pid = 4242
+            def wait(self, timeout):
+                raise engine.subprocess.TimeoutExpired(self.args, timeout)
+            def poll(self):
+                return None
+
+        with self.assertRaises(cancellation.JobCancelled):
+            engine.wait_for_grabber(Running(), iter(()), 30, cancelled=lambda: True)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch)
+            with patch("backend.engine.subprocess.Popen") as launch, \
+                    patch("backend.engine.wait_for_grabber", side_effect=cancellation.JobCancelled), \
+                    patch("backend.engine.os.killpg") as kill:
+                launch.return_value.__enter__.return_value = Running()
+                with self.assertRaises(cancellation.JobCancelled):
+                    engine.grab_compatible_guide({}, target, 3, engine.now(), cancelled=lambda: False)
+                kill.assert_called_once()
+
     def test_preceding_provider_date(self):
         instant = datetime(2026, 12, 4, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as scratch:
@@ -134,6 +156,9 @@ class TestClient:
 
     def put(self, path, **kwargs):
         return self.request("PUT", path, **kwargs)
+
+    def delete(self, path, **kwargs):
+        return self.request("DELETE", path, **kwargs)
 
 
 class ApiTests(unittest.TestCase):
@@ -323,6 +348,64 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(saved["streamStatus"], "verified")
         self.assertIn("1 playable", summary)
         self.assertIn("both", summary)
+
+    def test_job_cancel_all_history_and_duplicate_prevention(self):
+        payload = {"type": "channel_discovery", "title": "Find channels with EPG",
+                   "filters": {"countries": ["US"], "epg_status": "potential"}}
+        first = self.client.post("/api/v1/jobs", json=payload).json()
+        second = self.client.post("/api/v1/jobs", json=payload).json()
+        self.assertEqual(first["id"], second["id"])
+        self.assertTrue(second["deduplicated"])
+        with store.database() as db:
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()[0], 1)
+        epg = self.client.post("/api/v1/jobs", json={
+            "type": "epg_retrieval", "title": "Retrieve schedules",
+            "filters": {"countries": ["MX"], "epg_status": "potential"}}).json()
+        self.assertNotEqual(first["id"], epg["id"])
+        cancelled = self.client.post("/api/v1/jobs/cancel-all", json={})
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json()["cancelled"], 2)
+        with store.database() as db:
+            statuses = {row[0] for row in db.execute("SELECT status FROM jobs")}
+            self.assertEqual(statuses, {"cancelled"})
+        # Terminal history is removable while queued/running work and documents survive.
+        with store.database() as db:
+            queued = jobs.enqueue(db, "stream_validation", "Keep queued", {"ids": ["X"]})
+            done = jobs.enqueue(db, "stream_validation", "Done", {"ids": ["Y"]})
+            jobs.update(db, done, status="completed", completedAt=store.timestamp())
+            db.execute("INSERT INTO documents VALUES ('playlist','keep','{\"id\":\"keep\"}')")
+            db.execute("INSERT INTO schedules VALUES ('keep-schedule',?,?)",
+                       (store.timestamp(), gzip.compress(b"<tv/>", mtime=0)))
+        cleared = self.client.delete("/api/v1/jobs/history")
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.json()["deleted"], 3)
+        with store.database() as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT id FROM jobs")], [queued["id"]])
+            self.assertIsNotNone(db.execute(
+                "SELECT body FROM documents WHERE kind='playlist' AND id='keep'").fetchone())
+            self.assertIsNotNone(db.execute(
+                "SELECT guide FROM schedules WHERE id='keep-schedule'").fetchone())
+            store.put(db, "settings", {"refreshed": store.timestamp(), "schemaVersion": 3}, "catalog")
+            jobs.schedule(db)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'"
+            ).fetchone()[0], 0)
+
+    def test_single_job_cancel_and_filtered_cancellation(self):
+        job = self.client.post("/api/v1/jobs", json={
+            "type": "stream_validation", "title": "Cancel me",
+            "filters": {"countries": ["US"]}}).json()
+        response = self.client.delete(f"/api/v1/jobs/{job['id']}").json()
+        self.assertTrue(response["cancelled"])
+        with store.database() as db:
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            self.assertEqual(row[0], "cancelled")
+        with store.database() as db:
+            stored = __import__("json").loads(db.execute(
+                "SELECT body FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
+        with self.assertRaises(jobs.Cancelled):
+            jobs.refresh_schedules(stored, [], 3, engine.now())
 
     def test_existing_catalog_migrates_without_data_loss(self):
         self.add_catalog(catalog_channel("Keep.us@East", "Keep Me"))

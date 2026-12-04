@@ -27,6 +27,8 @@ FastAPI serves the existing React interface and API on port 8080. A separate wor
 
 The worker refreshes catalogs every 12 hours and supports 6, 12 or 24 hour deployment refresh intervals. Each provider or media request has limits. The IPTV-org grabber runs with two concurrent connections, and the worker processes up to four media probes concurrently according to Settings. Per-provider schedule caches are shared across playlists. Release publication stores the M3U, compressed guide and health report in one SQLite transaction. The plaintext guide is produced from the same compressed artifact.
 
+Background tasks are durable and can be cancelled while queued or running. Cancelling an EPG search terminates the active provider grabber process group and stops further provider/media batches. Repeated identical search submissions join the existing job instead of queueing duplicates. Large searches are confirmed before starting, and terminal job history can be cleared without touching playlists, deployments, schedules or the EPG cache.
+
 ## Create and publish a playlist
 
 1. Open **Discover Channels**, filter by country, category or language, and select feeds. Country filtering uses the feed's actual IPTV-org broadcast area (`c/`, `s/` and `ct/`), not only the parent channel country, so foreign regional variants stay out of USA/Mexico results. **Include international feeds** is disabled by default. **Find Channels with EPG** checks potential mappings. **Potential mapping** means an exact provider association exists. **EPG verified** means the service retrieved usable programme data; Now & Next shows real current or upcoming airings, and a future-only guide is labelled separately instead of being treated as missing.

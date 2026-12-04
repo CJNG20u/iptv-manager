@@ -13,7 +13,7 @@ from pathlib import Path
 
 from defusedxml.ElementTree import fromstring
 
-from . import regional_epg
+from . import cancellation, regional_epg
 
 EPG = Path(os.getenv("GRABBER_DIR", "/opt/epg"))
 OVERRIDES = Path(__file__).with_name("assets") / "epg-mappings.json"
@@ -99,7 +99,9 @@ def discover_providers(channels):
                                               xmltv_id=cid)
     return providers
 
-def grab_compatible_guide(mappings, workdir, timeout, started, *, usa=False, previous_date=False, days=3):
+def grab_compatible_guide(mappings, workdir, timeout, started, *, usa=False, previous_date=False, days=3,
+                          cancelled=None):
+    cancellation.check(cancelled)
     selected = ET.Element("channels")
     selected.extend(mappings.values())
     channels = workdir / "selected.channels.xml"
@@ -119,21 +121,24 @@ def grab_compatible_guide(mappings, workdir, timeout, started, *, usa=False, pre
         with subprocess.Popen(command, cwd=EPG, env=env, start_new_session=True,
                               stdout=log, stderr=subprocess.STDOUT) as process:
             try:
-                result = wait_for_grabber(process, progress, timeout)
-            except (subprocess.TimeoutExpired, ProviderUnavailable):
+                result = wait_for_grabber(process, progress, timeout, cancelled)
+            except (subprocess.TimeoutExpired, ProviderUnavailable, cancellation.JobCancelled):
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
                 raise
             if result:
                 raise subprocess.CalledProcessError(result, command)
+    cancellation.check(cancelled)
     with output.open("rb") as handle:
         return handle.read(MAX_GUIDE + 1)
 
-def wait_for_grabber(process, progress, timeout):
+def wait_for_grabber(process, progress, timeout, cancelled=None):
     deadline = time.monotonic() + timeout
     network_errors = 0
     successful = False
     while True:
+        if cancelled is not None and cancelled():
+            raise cancellation.JobCancelled
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(process.args, timeout)

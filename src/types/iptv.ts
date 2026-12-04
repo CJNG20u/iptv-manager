@@ -334,6 +334,7 @@ export interface BackgroundJob {
   completedAt?: string;
   relatedId?: string;
   summary?: string;
+  deduplicated?: boolean;
 }
 
 export type LogSeverity = 'info' | 'success' | 'warning' | 'error';

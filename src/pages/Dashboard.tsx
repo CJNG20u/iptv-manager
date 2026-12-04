@@ -27,6 +27,7 @@ export const Dashboard: React.FC = () => {
     openDeployWizardForPlaylist,
     runFindMissingEpgJob,
     runBulkStreamValidation,
+    cancelJob,
   } = useApp();
 
   const [chartDimension, setChartDimension] = useState<'country' | 'category'>('country');
@@ -91,6 +92,7 @@ export const Dashboard: React.FC = () => {
   }, [channels, chartDimension]);
 
   const runningJobs = jobs.filter((j) => j.status === 'running');
+  const missingEpgIds = channels.filter((c) => c.epgStatus !== 'verified').map((c) => c.id);
 
   // Donut SVG math
   const radius = 48;
@@ -122,11 +124,12 @@ export const Dashboard: React.FC = () => {
             <span>Find Channels with EPG</span>
           </button>
           <button
-            onClick={() => runFindMissingEpgJob()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] transition-colors whitespace-nowrap"
+            onClick={() => runFindMissingEpgJob(missingEpgIds, 'Find Missing EPG Schedules')}
+            disabled={missingEpgIds.length === 0}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] disabled:opacity-50 transition-colors whitespace-nowrap"
           >
             <CalendarCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-            <span>Find Missing EPG</span>
+            <span>Find Missing EPG ({missingEpgIds.length.toLocaleString()})</span>
           </button>
           <button
             onClick={() => runBulkStreamValidation(channels.map((c) => c.id), 'Validate All Catalog Streams')}
@@ -161,6 +164,12 @@ export const Dashboard: React.FC = () => {
               <span className="text-sm font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
                 {runningJobs[0].progress}%
               </span>
+              <button
+                onClick={() => cancelJob(runningJobs[0].id)}
+                className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline whitespace-nowrap"
+              >
+                Cancel
+              </button>
               <button
                 onClick={() => setActivePage('logs')}
                 className="text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:text-emerald-600 dark:hover:text-emerald-400 whitespace-nowrap"

@@ -33,6 +33,7 @@ export const EpgManager: React.FC = () => {
     jobs,
     findChannelEpg,
     runFindMissingEpgJob,
+    cancelJob,
     selectChannelEpgProvider,
     updateChannelMapping,
     addChannelEpgProviders,
@@ -139,6 +140,10 @@ export const EpgManager: React.FC = () => {
     });
   }, [channels, playlists, playlistFilter, countryFilter, issueFilter, searchQuery]);
 
+  const missingEpgIds = filteredChannels
+    .filter((c) => c.epgStatus !== 'verified')
+    .map((c) => c.id);
+
   const epgStats = useMemo(() => {
     const total = filteredChannels.length;
     const verified = filteredChannels.filter((c) => c.epgStatus === 'verified').length;
@@ -205,14 +210,15 @@ export const EpgManager: React.FC = () => {
           <button
             onClick={() =>
               runFindMissingEpgJob(
-                filteredChannels.filter((c) => c.epgStatus !== 'verified').map((c) => c.id),
+                missingEpgIds,
                 'Find Missing EPG Schedules'
               )
             }
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap"
+            disabled={missingEpgIds.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition-colors whitespace-nowrap"
           >
             <CalendarSearch className="w-4 h-4" />
-            <span>Find Missing EPG</span>
+            <span>Find Missing EPG ({missingEpgIds.length.toLocaleString()})</span>
           </button>
         </div>
       </div>
@@ -224,9 +230,18 @@ export const EpgManager: React.FC = () => {
             <span className="font-medium text-neutral-900 dark:text-neutral-100">
               {activeEpgJob.title} — {activeEpgJob.detail}
             </span>
-            <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
-              {activeEpgJob.progress}%
-            </span>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                {activeEpgJob.progress}%
+              </span>
+              <button
+                type="button"
+                onClick={() => cancelJob(activeEpgJob.id)}
+                className="rounded-md border border-rose-200 dark:border-rose-500/30 px-2.5 py-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+              >
+                Cancel
+              </button>
+            </div>
           </div>
           <div className="mt-2 h-1.5 w-full rounded-full bg-neutral-200 dark:bg-[#272C33] overflow-hidden">
             <div

@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from . import discovery, engine, schedules
-from .jobs import enqueue, record_probe, selected_stream, update
+from .jobs import SEARCH_JOB_TYPES, enqueue, record_probe, selected_stream, update
 from .network import download
 from .playlist import ASSETS, import_m3u, render
 from .probe import probe
@@ -42,7 +42,7 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 @app.middleware("http")
 async def protect(request, call_next):
     path = request.url.path
-    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+    if request.method not in {"GET", "HEAD", "OPTIONS", "DELETE"}:
         origin = request.headers.get("origin")
         if origin and origin != str(request.base_url).rstrip("/"):
             return JSONResponse({"detail": "Cross-origin write rejected"}, 403)
@@ -419,8 +419,38 @@ def create_job(value: dict):
             raise HTTPException(422, "Job supports up to 100000 selected feed IDs")
         if not ids and not filters and kind != "catalog_refresh":
             raise HTTPException(422, "Select at least one feed or provide discovery filters")
-        return enqueue(db, kind, value.get("title", "Refresh"),
-                       {"ids": list(dict.fromkeys(ids)), "filters": filters})
+        args = {"ids": list(dict.fromkeys(ids)), "filters": filters}
+        if kind in SEARCH_JOB_TYPES:
+            # Repeated button clicks must join the existing search instead of
+            # queueing an identical provider/stream sweep.
+            key = json.dumps({"type": kind, "args": args}, sort_keys=True, separators=(",", ":"))
+            for row in db.execute("SELECT body FROM jobs WHERE status IN ('queued','running')"):
+                existing = json.loads(row[0])
+                if (existing.get("type") == kind and json.dumps(
+                        {"type": existing.get("type"), "args": existing.get("args") or {}},
+                        sort_keys=True, separators=(",", ":")) == key):
+                    return {**existing, "deduplicated": True}
+        return enqueue(db, kind, value.get("title", "Refresh"), args)
+
+
+@app.post(API + "/jobs/cancel-all")
+def cancel_all_jobs():
+    with database() as db:
+        cancelled = 0
+        for row in db.execute("SELECT body FROM jobs WHERE status IN ('queued','running')").fetchall():
+            job = json.loads(row[0])
+            if job["type"] in SEARCH_JOB_TYPES:
+                update(db, job, status="cancelled", completedAt=timestamp())
+                cancelled += 1
+    return {"cancelled": cancelled}
+
+
+@app.delete(API + "/jobs/history")
+def clear_job_history():
+    with database() as db:
+        deleted = db.execute(
+            "DELETE FROM jobs WHERE status IN ('completed','failed','cancelled')").rowcount
+    return {"deleted": deleted}
 
 
 @app.delete(API + "/jobs/{jid}")
@@ -428,8 +458,10 @@ def cancel_job(jid: str):
     with database() as db:
         row = db.execute("SELECT body FROM jobs WHERE id=? AND status IN ('queued','running')", (jid,)).fetchone()
         if row:
-            update(db, json.loads(row[0]), status="cancelled", completedAt=timestamp())
-    return {}
+            job = json.loads(row[0])
+            update(db, job, status="cancelled", completedAt=timestamp())
+            return {**job, "cancelled": True}
+    return {"cancelled": False}
 
 
 @app.post(API + "/playlists/{pid}/validate")

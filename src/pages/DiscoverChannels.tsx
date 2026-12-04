@@ -28,6 +28,7 @@ import {
   formatRelativeTime,
 } from '../components/ChannelVisuals';
 import { useApp } from '../context/AppContext';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { getChannelCurrentAndNext } from '../services/programmes';
 import { apiClient, request } from '../services/apiClient';
 import {
@@ -55,6 +56,7 @@ export const DiscoverChannels: React.FC = () => {
     runFindMissingEpgJob,
     runDiscoverChannelsWithEpgJob,
     runFindWorkingChannelsWithEpg,
+    cancelJob,
     setSelectedPlaylistId,
     setActivePage,
     settings,
@@ -96,6 +98,13 @@ export const DiscoverChannels: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [selectAllLoading, setSelectAllLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const [preparingDiscoverySearch, setPreparingDiscoverySearch] = useState(false);
+  const [pendingSearch, setPendingSearch] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    start: () => void;
+  } | null>(null);
   const query = new URLSearchParams({
     q: searchQuery.trim(), countries: selectedCountries.join(','), category: selectedCategory,
     language: selectedLanguage, resolution: selectedResolution, scope: selectedScope,
@@ -139,6 +148,25 @@ export const DiscoverChannels: React.FC = () => {
     (j) => ['channel_discovery', 'stream_validation', 'find_working_channels', 'epg_retrieval'].includes(j.type)
       && j.status === 'running'
   );
+  const discoverySearchActive = jobs.some(
+    (j) => j.type === 'channel_discovery' && ['queued', 'running'].includes(j.status)
+  );
+  const workingSearchActive = jobs.some(
+    (j) => j.type === 'find_working_channels' && ['queued', 'running'].includes(j.status)
+  );
+
+  const confirmLargeSearch = (title: string, count: number, start: () => void, confirmLabel: string) => {
+    if (count > 500) {
+      setPendingSearch({
+        title: `Confirm large search`,
+        description: `${title} will inspect ${count.toLocaleString()} channels. Large searches run in the background and can be cancelled from the progress panel or Activity Logs.`,
+        confirmLabel,
+        start,
+      });
+      return;
+    }
+    start();
+  };
 
   const toggleCountry = (code: string) => {
     setSelectedCountries((prev) =>
@@ -198,19 +226,47 @@ export const DiscoverChannels: React.FC = () => {
     pushToast(`Selected ${matching.length} channels in ${cat}`, 'info');
   };
 
-  const handleFindChannelsWithEpg = () => {
-    setSelectedEpgFilter('verified');
-    runDiscoverChannelsWithEpgJob(selectedCountries, selectedCategory,
-      { ...activeFilters, epg_status: 'potential' });
+  const handleFindChannelsWithEpg = async () => {
+    if (total === 0 || discoverySearchActive || preparingDiscoverySearch) return;
+    setPreparingDiscoverySearch(true);
+    try {
+      const params = new URLSearchParams(query);
+      params.set('epg_status', 'potential');
+      const filters = { ...activeFilters, epg_status: 'potential' };
+      const result = await apiClient.matchingIds(params.toString());
+      if (result.ids.length === 0) {
+        pushToast('No potential EPG mappings match these filters', 'info');
+        return;
+      }
+      confirmLargeSearch('Finding channels with EPG', result.ids.length, () => {
+        runDiscoverChannelsWithEpgJob(selectedCountries, selectedCategory, filters,
+          `Find channels with EPG (${result.ids.length.toLocaleString()})`);
+        setSelectedEpgFilter('verified');
+      }, 'Start EPG search');
+    } catch (error) {
+      pushToast('Could not count matching feeds', 'error', error instanceof Error ? error.message : String(error));
+    } finally {
+      setPreparingDiscoverySearch(false);
+    }
   };
 
   const handleFindWorkingChannels = () => {
-    runFindWorkingChannelsWithEpg(
-      activeFilters,
-      `Find working channels with EPG in ${total || 'matching'} feeds`
-    );
-    setSelectedEpgFilter('verified');
-    setSelectedStreamFilter('verified');
+    if (total === 0 || workingSearchActive) return;
+    confirmLargeSearch('Finding working channels with verified EPG', total, () => {
+      runFindWorkingChannelsWithEpg(
+        activeFilters,
+        `Find working channels with EPG in ${total} feeds`
+      );
+      setSelectedEpgFilter('verified');
+      setSelectedStreamFilter('verified');
+    }, 'Start validation');
+  };
+
+  const handleTestAllFiltered = () => {
+    if (total === 0) return;
+    confirmLargeSearch('Testing streams for filtered feeds', total, () => {
+      runBulkStreamValidation([], `Validate ${total} filtered feeds`, activeFilters);
+    }, 'Start stream tests');
   };
 
   const resetFilters = () => {
@@ -286,18 +342,25 @@ export const DiscoverChannels: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={handleFindChannelsWithEpg}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap shadow-xs"
+            disabled={total === 0 || discoverySearchActive || preparingDiscoverySearch}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap shadow-xs"
+            title={discoverySearchActive ? 'A discovery search is already queued or running' : undefined}
           >
             <SearchCheck className="w-4 h-4" />
-            <span>Find Channels with EPG</span>
+            <span>
+              {preparingDiscoverySearch
+                ? 'Counting matching feeds…'
+                : `Find Channels with EPG (${total.toLocaleString()})`}
+            </span>
           </button>
           <button
             onClick={handleFindWorkingChannels}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border border-emerald-600/50 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/10 transition-colors whitespace-nowrap"
-            title="Validate both verified schedule availability and actual stream playback for the active filters"
+            disabled={total === 0 || workingSearchActive}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border border-emerald-600/50 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+            title={workingSearchActive ? 'A working-channel search is already queued or running' : 'Validate both verified schedule availability and actual stream playback for the active filters'}
           >
             <Play className="w-4 h-4" />
-            <span>Find Working Channels with EPG</span>
+            <span>Find Working Channels with EPG ({total.toLocaleString()})</span>
           </button>
 
           {/* View Switcher */}
@@ -337,9 +400,19 @@ export const DiscoverChannels: React.FC = () => {
             <span className="font-medium text-neutral-900 dark:text-neutral-100">
               {activeDiscoveryJob.title} — {activeDiscoveryJob.detail}
             </span>
-            <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
-              {activeDiscoveryJob.progress}%
-            </span>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                {activeDiscoveryJob.progress}%
+              </span>
+              <button
+                type="button"
+                onClick={() => cancelJob(activeDiscoveryJob.id)}
+                className="inline-flex items-center gap-1 rounded-md border border-rose-200 dark:border-rose-500/30 px-2.5 py-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+            </div>
           </div>
           <div className="mt-2 h-1.5 w-full rounded-full bg-neutral-200 dark:bg-[#272C33] overflow-hidden">
             <div
@@ -689,10 +762,10 @@ export const DiscoverChannels: React.FC = () => {
           <button
             type="button"
             disabled={total === 0}
-            onClick={() => runBulkStreamValidation([], `Validate ${total} filtered feeds`, activeFilters)}
+            onClick={handleTestAllFiltered}
             className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830] disabled:opacity-40"
           >
-            Test all {total} filtered feeds
+            Test all {total.toLocaleString()} filtered feeds
           </button>
           <span className="text-neutral-400 dark:text-neutral-500">
             Background validation keeps running when you change pages or close this browser.
@@ -1344,6 +1417,18 @@ export const DiscoverChannels: React.FC = () => {
           </form>
         </div>
       )}
+      <ConfirmDialog
+        open={pendingSearch !== null}
+        title={pendingSearch?.title ?? ''}
+        description={pendingSearch?.description ?? ''}
+        confirmLabel={pendingSearch?.confirmLabel ?? 'Start'}
+        onCancel={() => setPendingSearch(null)}
+        onConfirm={() => {
+          const action = pendingSearch;
+          setPendingSearch(null);
+          action?.start();
+        }}
+      />
     </div>
   );
 };

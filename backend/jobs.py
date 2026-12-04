@@ -6,16 +6,24 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from . import catalog, discovery, engine, schedules
+from . import cancellation, catalog, discovery, engine, schedules
+from .cancellation import JobCancelled as Cancelled
 from .playlist import render
 from .probe import probe
 from .store import channel, collect, database, get, initialize, put, timestamp
 
 LOG = logging.getLogger(__name__)
 
+SEARCH_JOB_TYPES = {"channel_discovery", "epg_retrieval", "smart_epg_matching",
+                    "stream_validation", "find_working_channels", "catalog_refresh"}
 
-class Cancelled(Exception):
-    pass
+
+def job_cancelled(job_id):
+    def check():
+        with database() as db:
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return not row or row[0] == "cancelled"
+    return check
 
 
 def enqueue(db, kind, title, args, related=None):
@@ -47,7 +55,10 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
     end = schedules.window(start, days)
     errors = set()
     deadline = time.monotonic() + engine.GRAB_BUDGET
+    cancelled = job_cancelled(job["id"])
+    cancellation.check(cancelled)
     for ch, item in pairs:
+        cancellation.check(cancelled)
         if item.get("enabled") is False:
             continue
         feed = ch.get("sourceFeedId") or ch["id"]
@@ -58,7 +69,10 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
             if config["customXmltvUrl"].startswith("upload:"):
                 continue
             try:
-                schedules.retrieve_custom(config["customXmltvUrl"], feed, config["exactXmltvId"], start, days)
+                schedules.retrieve_custom(config["customXmltvUrl"], feed, config["exactXmltvId"], start,
+                                          days, cancelled=cancelled)
+            except Cancelled:
+                raise
             except Exception:
                 errors.add("Custom XMLTV retrieval failed")
             continue
@@ -75,6 +89,7 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
                 pending[rank, site].append((engine.AZTECA_NATIONAL, row))
     combined = defaultdict(dict)
     for i, ((_, site), rows) in enumerate(sorted(pending.items())):
+        cancellation.check(cancelled)
         progress(job, f"Checking {site}", i, len(pending))
         batch = {}
         with database() as db:
@@ -95,15 +110,19 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
         batch_failed = False
         batch_items = list(batch.items())
         for offset in range(0, len(batch_items), 25):
+            cancellation.check(cancelled)
             if time.monotonic() >= deadline:
                 return sorted({*errors, "EPG job reached its retrieval time budget"})
             try:
                 group = dict(batch_items[offset:offset + 25])
-                retrieved = schedules.retrieve(site, group, start, days)
+                retrieved = schedules.retrieve(site, group, start, days, cancelled=cancelled)
+                cancellation.check(cancelled)
                 if len(retrieved) < len(group):
                     errors.add(f"{site}: no usable programmes for one or more exact feeds")
                 for feed, guide in retrieved.items():
                     engine.merge_schedule(combined[feed], guide)
+            except Cancelled:
+                raise
             except Exception as exc:
                 LOG.warning("Provider %s failed (%s)", site, type(exc).__name__)
                 errors.add(f"{site}: {type(exc).__name__}")
@@ -121,9 +140,12 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
 
 def check_streams(job, pairs, *, all_streams=False, select_working=False):
     targets = {}
+    cancelled = job_cancelled(job["id"])
+    cancellation.check(cancelled)
     with database() as db:
         prefs = get(db, "settings", "user") or {}
         for ch, item in pairs:
+            cancellation.check(cancelled)
             if item.get("enabled") is False:
                 continue
             cid = ch["id"]
@@ -279,8 +301,9 @@ def resolve_ids(db, args):
 def execute(job):
     args = job["args"]
     kind = job["type"]
+    cancelled = job_cancelled(job["id"])
     if kind == "catalog_refresh":
-        return f"Indexed {catalog.refresh()} feeds"
+        return f"Indexed {catalog.refresh(cancelled=cancelled)} feeds"
     if kind in {"stream_validation", "find_working_channels"}:
         with database() as db:
             ids = resolve_ids(db, args)
@@ -293,6 +316,7 @@ def execute(job):
         working = scheduled = both = 0
         with database() as db:
             for ch, _ in pairs:
+                cancellation.check(cancelled)
                 current = channel(db, ch["id"]) or ch
                 source = next((s for s in current["streams"]
                                if s["id"] == current["selectedStreamId"]), None)
@@ -339,7 +363,8 @@ def schedule(db):
     pending = [json.loads(row[0]) for row in db.execute(
         "SELECT body FROM jobs WHERE status IN ('queued','running')")]
     meta = get(db, "settings", "catalog")
-    last_catalog = db.execute("SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'").fetchone()[0]
+    last_catalog = (meta or {}).get("refreshed") or db.execute(
+        "SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'").fetchone()[0]
     before = engine.now() - timedelta(hours=12 if meta else 0.25)
     if (not last_catalog or last_catalog < before.isoformat()
             or (meta or {}).get("schemaVersion", 0) < 3) and not any(

@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from . import engine, regional_epg
+from . import cancellation, engine, regional_epg
 from .network import download
 from .store import database, timestamp
 
@@ -66,13 +66,15 @@ def cached(db, site, feed, key, start, end, url=""):
     return schedule.get(feed, {}), row["fetched"]
 
 
-def retrieve(site, batch, start, days):
+def retrieve(site, batch, start, days, cancelled=None):
+    cancellation.check(cancelled)
     if site in regional_epg.SOURCES:
-        payload = regional_epg.grab(site, batch, download, start)
+        payload = regional_epg.grab(site, batch, download, start, cancelled=cancelled)
     else:
         with tempfile.TemporaryDirectory() as scratch:
             payload = engine.grab_compatible_guide(batch, Path(scratch), min(300, 40 + 20 * len(batch)),
-                                                   start, previous_date=True, days=days)
+                                                   start, previous_date=True, days=days, cancelled=cancelled)
+    cancellation.check(cancelled)
     schedules = engine.read_programmes(payload, batch, start, window(start, days))
     with database() as db:
         for feed, entries in schedules.items():
@@ -83,8 +85,10 @@ def retrieve(site, batch, start, days):
     return schedules
 
 
-def retrieve_custom(url, feed, key, start, days, payload=None):
+def retrieve_custom(url, feed, key, start, days, payload=None, cancelled=None):
+    cancellation.check(cancelled)
     root = engine.parse_guide(unpack(download(url) if payload is None else payload))
+    cancellation.check(cancelled)
     entries = engine.select_programmes(root, {key}, start, window(start, days)).get(key, {})
     if entries:
         result = ET.Element("tv")

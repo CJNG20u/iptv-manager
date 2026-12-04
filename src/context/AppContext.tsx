@@ -130,9 +130,11 @@ interface AppContextValue {
   // Bulk background jobs (continue running across page switches)
   runBulkStreamValidation: (channelIds: string[], label?: string, filters?: Record<string, unknown>) => string;
   runFindMissingEpgJob: (channelIds?: string[], label?: string, filters?: Record<string, unknown>) => string;
-  runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>) => string;
+  runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>, label?: string) => string;
   runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[]) => string;
   cancelJob: (jobId: string) => void;
+  cancelAllSearches: () => void;
+  clearJobHistory: () => void;
 
   // Playlist actions
   createPlaylist: (data: {
@@ -363,9 +365,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (error) { report(error); }
   };
   const startJob = (type: string, title: string, input: Record<string, unknown>) => {
+    const requested = Array.isArray(input.ids) ? input.ids.length : 0;
+    if (requested > 500 && !window.confirm(
+      `${title} will inspect ${requested.toLocaleString()} channels. Large searches run in the background and can be cancelled. Continue?`
+    )) return '';
     mutate(async () => {
-      await request('/jobs', 'POST', { type, title, ...input });
-      pushToast('Job queued', 'info', title);
+      const job = await request<BackgroundJob>('/jobs', 'POST', { type, title, ...input });
+      if (job.deduplicated) {
+        pushToast('Job already queued', 'info', `${job.title} is already queued or running.`);
+      } else {
+        pushToast('Job queued', 'info', title);
+      }
     });
     return '';
   };
@@ -453,11 +463,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'stream_validation', title, filters ? { ids, filters } : { ids }),
     runFindMissingEpgJob: (ids = channels.map(c => c.id), title = 'Retrieve EPG', filters) => startJob(
       'epg_retrieval', title, filters ? { ids, filters } : { ids }),
-    runDiscoverChannelsWithEpgJob: (countries, category, filters) => startJob(
-      'channel_discovery', 'Find channels with EPG', filters ? { filters } : { countries, category }),
+    runDiscoverChannelsWithEpgJob: (countries, category, filters, label = 'Find channels with EPG') => startJob(
+      'channel_discovery', label, filters ? { filters } : { countries, category }),
     runFindWorkingChannelsWithEpg: (filters, title = 'Find working channels with EPG', ids = []) =>
       startJob('find_working_channels', title, { filters, ids }),
-    cancelJob: id => mutate(() => request(`/jobs/${id}`, 'DELETE', {})),
+    cancelJob: id => mutate(async () => {
+      await request(`/jobs/${encodeURIComponent(id)}`, 'DELETE', {});
+      pushToast('Job cancelled', 'info');
+    }),
+    cancelAllSearches: () => mutate(async () => {
+      const result = await request<{ cancelled: number }>('/jobs/cancel-all', 'POST', {});
+      pushToast('Searches cancelled', result.cancelled ? 'success' : 'info',
+        `${result.cancelled} queued or running search${result.cancelled === 1 ? '' : 'es'} cancelled.`);
+    }),
+    clearJobHistory: () => mutate(async () => {
+      const result = await request<{ deleted: number }>('/jobs/history', 'DELETE');
+      pushToast('Job history cleared', 'success', `${result.deleted} terminal job records removed.`);
+    }),
     createPlaylist, updatePlaylist, addChannelsToPlaylist, duplicatePlaylist,
     deletePlaylist: id => mutate(() => request(`/playlists/${id}`, 'DELETE', {})),
     importPlaylist: async input => {

@@ -27,6 +27,8 @@ export const ActivityLogs: React.FC = () => {
     openLogsForRelated,
     clearLogs,
     cancelJob,
+    cancelAllSearches,
+    clearJobHistory,
     runBulkStreamValidation,
     runFindMissingEpgJob,
     pushToast,
@@ -37,6 +39,22 @@ export const ActivityLogs: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<'all' | LogCategory>('all');
   const [expandedLogIds, setExpandedLogIds] = useState<Set<string>>(new Set());
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [confirmClearHistoryOpen, setConfirmClearHistoryOpen] = useState(false);
+
+  const activeJobs = jobs.filter((job) => job.status === 'running' || job.status === 'queued');
+  const terminalJobs = jobs.filter(
+    (job) => job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+  );
+  const searchJobTypes = new Set([
+    'channel_discovery',
+    'epg_retrieval',
+    'smart_epg_matching',
+    'stream_validation',
+    'find_working_channels',
+    'catalog_refresh',
+  ]);
+  const activeSearches = activeJobs.filter((job) => searchJobTypes.has(job.type));
+  const displayedJobs = [...activeJobs, ...terminalJobs.slice(0, 6)];
 
   const toggleExpand = (id: string) => {
     setExpandedLogIds((prev) => {
@@ -106,10 +124,27 @@ export const ActivityLogs: React.FC = () => {
           </button>
           <button
             onClick={() => runFindMissingEpgJob(undefined, 'Background Missing EPG Sweep')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] whitespace-nowrap"
+            disabled={channels.length === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] disabled:opacity-40 whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5 text-emerald-500" />
-            <span>Run EPG Sweep</span>
+            <span>Run EPG Sweep ({channels.length.toLocaleString()})</span>
+          </button>
+          <button
+            onClick={cancelAllSearches}
+            disabled={activeSearches.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-40 whitespace-nowrap"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Cancel All Searches</span>
+          </button>
+          <button
+            onClick={() => setConfirmClearHistoryOpen(true)}
+            disabled={terminalJobs.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] disabled:opacity-40 whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Clear History</span>
           </button>
           <button
             onClick={handleExportLogs}
@@ -141,7 +176,8 @@ export const ActivityLogs: React.FC = () => {
             </p>
           </div>
           <span className="text-xs font-mono tabular-nums text-neutral-500">
-            {jobs.filter((j) => j.status === 'running').length} running · {jobs.length} recent
+            {jobs.filter((j) => j.status === 'running').length} running ·{' '}
+            {jobs.filter((j) => j.status === 'queued').length} queued · {jobs.length} recent
           </span>
         </div>
 
@@ -151,7 +187,7 @@ export const ActivityLogs: React.FC = () => {
           </div>
         ) : (
           <div className="divide-y divide-neutral-200 dark:divide-[#242930]">
-            {jobs.slice(0, 6).map((job) => (
+            {displayedJobs.map((job) => (
               <div key={job.id} className="px-6 py-4 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
@@ -184,7 +220,7 @@ export const ActivityLogs: React.FC = () => {
                     <span className="text-xs font-mono tabular-nums text-neutral-400">
                       {formatRelativeTime(job.startedAt)}
                     </span>
-                    {job.status === 'running' && (
+                    {(job.status === 'running' || job.status === 'queued') && (
                       <button
                         onClick={() => cancelJob(job.id)}
                         className="px-2.5 py-1 text-xs font-medium rounded-md border border-neutral-200 dark:border-[#2D333B] text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
@@ -343,6 +379,19 @@ export const ActivityLogs: React.FC = () => {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmClearHistoryOpen}
+        title="Clear completed, failed and cancelled job history?"
+        description="This permanently deletes terminal background job records from the database. Queued and running jobs are kept. Existing playlists, deployments, schedules and EPG cache are not affected."
+        confirmLabel="Clear Job History"
+        destructive
+        onCancel={() => setConfirmClearHistoryOpen(false)}
+        onConfirm={() => {
+          clearJobHistory();
+          setConfirmClearHistoryOpen(false);
+        }}
+      />
 
       <ConfirmDialog
         open={confirmClearOpen}

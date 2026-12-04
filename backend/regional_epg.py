@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 from defusedxml.ElementTree import iterparse
 
+from . import cancellation
+
 SOURCES = {
     "roku-local": (
         "https://raw.githubusercontent.com/matthuisman/i.mjh.nz/master/Roku/all.xml.gz",
@@ -228,9 +230,11 @@ def events_from_fnx(page, date):
         yield start, start + timedelta(seconds=duration), html.unescape(title).strip(), None
 
 
-def grab(provider, mappings, download, started):
+def grab(provider, mappings, download, started, cancelled=None):
+    cancellation.check(cancelled)
     url, _ = SOURCES[provider]
     content = None if provider == "fnx.org" else download(url, SOURCE_LIMIT)
+    cancellation.check(cancelled)
     root = ET.Element("tv")
     for cid in mappings:
         ET.SubElement(root, "channel", id=cid)
@@ -239,6 +243,7 @@ def grab(provider, mappings, download, started):
     else:
         page = content.decode("utf-8") if content is not None else ""
         for cid, mapping in mappings.items():
+            cancellation.check(cancelled)
             if provider == "tvcuatro.tv":
                 events = events_from_tvcuatro(page)
             elif provider == "multimediostv.com":
@@ -246,7 +251,7 @@ def grab(provider, mappings, download, started):
             elif provider == "fnx.org":
                 dates = [(started + timedelta(days=day)).date() for day in range(-1, 3)]
                 events = (event for date in dates for event in events_from_fnx(
-                    download(f"{url}?date={date}", SOURCE_LIMIT).decode("utf-8"), date))
+                    download_checked(url, date, download, cancelled), date))
             else:
                 events = events_from_json_ld(page, mapping.get("site_id"),
                                             url if provider == "programaciontv.com.mx" else None)
@@ -259,4 +264,12 @@ def grab(provider, mappings, download, started):
                 ET.SubElement(programme, "title", lang="en" if provider == "fnx.org" else "es").text = title
                 if isinstance(description, str) and description:
                     ET.SubElement(programme, "desc", lang="es").text = description
+    cancellation.check(cancelled)
     return ET.tostring(root, encoding="utf-8")
+
+
+def download_checked(url, date, download, cancelled):
+    cancellation.check(cancelled)
+    data = download(f"{url}?date={date}", SOURCE_LIMIT).decode("utf-8")
+    cancellation.check(cancelled)
+    return data
