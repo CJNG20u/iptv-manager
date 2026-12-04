@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — premium UI and multi-theme system
+
+- Added a token-based design system with Midnight Purple, Emerald Dark, OLED
+  Black and Light Mode themes.
+- Added a Settings theme gallery with keyboard-operable preview cards,
+  localStorage persistence, pre-paint theme restoration and legacy-value
+  fallback.
+- Redesigned the sidebar, top bar, dashboard metrics, playlist EPG coverage
+  panel, settings appearance section, cards, tables, buttons, badges, dialogs
+  and toasts.
+- Added reduced-motion, increased-contrast and visible-focus support.
+- Added theme, persistence, fallback and navigation regression tests.
+
 ## Unreleased — global production readiness
 
 ### Performance

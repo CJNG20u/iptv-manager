@@ -67,6 +67,21 @@ before/after table and methodology, and
 security, international, Docker and rollback validation report. These are
 micro-benchmarks, not guarantees for every provider or host.
 
+## Premium themes
+
+The interface ships with four complete themes, selectable from **Settings →
+Appearance** or the palette button in the top bar:
+
+- **Midnight Purple** — the default deep navy, violet and cyan theme.
+- **Emerald Dark** — charcoal green with emerald accents.
+- **OLED Black** — true-black surfaces with restrained indigo accents.
+- **Light Mode** — clean white surfaces with accessible indigo actions.
+
+Theme tokens cover backgrounds, surfaces, borders, typography, buttons,
+badges, tables, forms and dialogs. The selection is stored in browser
+`localStorage`, restored before first paint to avoid a theme flash, and
+respects reduced-motion and increased-contrast preferences.
+
 ## Architecture
 
 FastAPI serves the existing React interface and API on port 8080. A separate worker processes the persistent SQLite job queue. The `iptv-data` volume contains the database, catalog, provider schedules and versioned release artifacts. The `grabber-cache` volume holds the pinned IPTV-org grabber's cache. Both containers restart automatically. The public health check is `/healthz`.
