@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { getCurrentAndNextProgramme } from '../services/programmes';
+import { getChannelCurrentAndNext } from '../services/programmes';
 import { apiClient } from '../services/apiClient';
 import {
   ChannelLogo,
@@ -65,8 +65,9 @@ export const ChannelDetailsModal: React.FC = () => {
   );
 
   const { current, next, progressPct } = useMemo(
-    () => getCurrentAndNextProgramme(programmes),
-    [programmes]
+    () => channel ? getChannelCurrentAndNext(channel, programmes)
+      : { current: null, next: null, progressPct: 0 },
+    [channel, programmes]
   );
 
   const dayTabs = useMemo(() => {
@@ -325,7 +326,8 @@ export const ChannelDetailsModal: React.FC = () => {
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-neutral-500">Regional feed</span>
                       <span className="text-neutral-900 dark:text-neutral-100 font-medium">
-                        {channel.feed.regionLabel}
+                        {channel.feed.countryFlag || channel.countryFlag} {channel.feed.countryName || channel.countryName}
+                        {' · '}{channel.feed.regionLabel}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2">
@@ -406,10 +408,37 @@ export const ChannelDetailsModal: React.FC = () => {
                       </div>
                     )}
                   </div>
+                ) : next ? (
+                  <div className="mt-4 space-y-3">
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
+                      <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                        No programme airing now
+                      </p>
+                      <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                        The verified schedule starts later. Coverage is not fabricated.
+                      </p>
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between text-xs text-neutral-500 dark:text-neutral-400">
+                        <span>Up next</span>
+                        <span className="font-mono tabular-nums">
+                          {formatClockTime(next.startTime)} – {formatClockTime(next.endTime)}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm font-medium text-neutral-900 dark:text-neutral-100">
+                        {next.title}
+                      </p>
+                      <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
+                        {next.description}
+                      </p>
+                    </div>
+                  </div>
                 ) : (
                   <div className="mt-4 py-4 text-center">
                     <p className="text-sm font-medium text-neutral-700 dark:text-neutral-300">
-                      No verified EPG schedule available
+                      {channel.epgStatus === 'verified' || channel.scheduleDurationHours > 0
+                        ? 'Verified guide available, but no current or upcoming programme in the cached window'
+                        : 'No verified EPG schedule available'}
                     </p>
                     <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                       Unverified schedules are never fabricated. Search EPG adapters to locate a verified XMLTV match.
@@ -575,6 +604,11 @@ export const ChannelDetailsModal: React.FC = () => {
                               {stream.latencyMs && (
                                 <span className="text-neutral-400 font-mono tabular-nums">
                                   {stream.latencyMs}ms
+                                </span>
+                              )}
+                              {stream.lastCheckedAt && (
+                                <span className="text-neutral-400">
+                                  Checked {formatRelativeTime(stream.lastCheckedAt)}
                                 </span>
                               )}
                             </div>

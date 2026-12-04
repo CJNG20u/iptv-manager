@@ -128,9 +128,10 @@ interface AppContextValue {
   ) => { flaggedItemIds: string[]; summary: string };
 
   // Bulk background jobs (continue running across page switches)
-  runBulkStreamValidation: (channelIds: string[], label?: string) => string;
-  runFindMissingEpgJob: (channelIds?: string[], label?: string) => string;
-  runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string) => string;
+  runBulkStreamValidation: (channelIds: string[], label?: string, filters?: Record<string, unknown>) => string;
+  runFindMissingEpgJob: (channelIds?: string[], label?: string, filters?: Record<string, unknown>) => string;
+  runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>) => string;
+  runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[]) => string;
   cancelJob: (jobId: string) => void;
 
   // Playlist actions
@@ -195,6 +196,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     theme: 'system', apiMode: 'backend', apiBasePath: '/api/v1', serverBaseUrl: window.location.origin,
     defaultCountryCode: '', defaultLanguage: 'All', defaultEpgDurationDays: 3,
     autoRefreshIntervalHours: 12, streamValidationTimeoutSec: 8, concurrentValidationLimit: 1,
+    includeInternationalFeeds: false,
     epgMatchingMode: 'automatic', authEnabled: false, authUsername: 'admin',
     epgProviders: [], lastAutoRefreshAt: '', nextScheduledRefreshAt: '',
   };
@@ -447,10 +449,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return { flaggedItemIds: flagged.map(i => i.itemId), summary: `${flagged.length} items lack a verified schedule` };
     },
-    runBulkStreamValidation: (ids, title = 'Validate streams') => startJob('stream_validation', title, { ids }),
-    runFindMissingEpgJob: (ids = channels.map(c => c.id), title = 'Retrieve EPG') => startJob('epg_retrieval', title, { ids }),
-    runDiscoverChannelsWithEpgJob: (countries, category) =>
-      startJob('channel_discovery', 'Find channels with EPG', { countries, category }),
+    runBulkStreamValidation: (ids, title = 'Validate streams', filters) => startJob(
+      'stream_validation', title, filters ? { ids, filters } : { ids }),
+    runFindMissingEpgJob: (ids = channels.map(c => c.id), title = 'Retrieve EPG', filters) => startJob(
+      'epg_retrieval', title, filters ? { ids, filters } : { ids }),
+    runDiscoverChannelsWithEpgJob: (countries, category, filters) => startJob(
+      'channel_discovery', 'Find channels with EPG', filters ? { filters } : { countries, category }),
+    runFindWorkingChannelsWithEpg: (filters, title = 'Find working channels with EPG', ids = []) =>
+      startJob('find_working_channels', title, { filters, ids }),
     cancelJob: id => mutate(() => request(`/jobs/${id}`, 'DELETE', {})),
     createPlaylist, updatePlaylist, addChannelsToPlaylist, duplicatePlaylist,
     deletePlaylist: id => mutate(() => request(`/playlists/${id}`, 'DELETE', {})),

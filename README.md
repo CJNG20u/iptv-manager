@@ -29,9 +29,9 @@ The worker refreshes catalogs every 12 hours and supports 6, 12 or 24 hour deplo
 
 ## Create and publish a playlist
 
-1. Open **Discover Channels**, filter by country, category or language, and select feeds. **Find Channels with EPG** checks a bounded batch of potential mappings. **Potential mapping** means an exact provider association exists. **EPG verified** means the service retrieved usable programme data.
+1. Open **Discover Channels**, filter by country, category or language, and select feeds. Country filtering uses the feed's actual IPTV-org broadcast area (`c/`, `s/` and `ct/`), not only the parent channel country, so foreign regional variants stay out of USA/Mexico results. **Include international feeds** is disabled by default. **Find Channels with EPG** checks potential mappings. **Potential mapping** means an exact provider association exists. **EPG verified** means the service retrieved usable programme data; Now & Next shows real current or upcoming airings, and a future-only guide is labelled separately instead of being treated as missing.
 2. Create a playlist from the selection or start from **Playlists**. Import M3U text, an M3U file or an HTTP(S) playlist URL. The import panel also offers **XLab USA & Mexico**, an optional 84-feed starter. Imported stream URLs remain as supplied. Use sources you are authorized to access.
-3. In the playlist, enable or disable entries, reorder them, edit their labels and groups, and select replacement streams. Validate streams to distinguish verified media packets from reachability, timeouts, authentication errors and unsupported sources. A failed probe leaves the entry in place.
+3. In the playlist, enable or disable entries, reorder them, edit their labels and groups, and select replacement streams. Validate streams individually or in background jobs to distinguish verified media packets from reachability, timeouts, authentication errors and unsupported sources. Probes inspect bounded HLS/MPEG-TS/fMP4 payloads; an HTTP 200 response alone is never treated as playable. Results and last-tested timestamps persist, and discovery can filter by verified, failed or untested streams. A failed probe leaves the entry and every discovered source in place.
 4. Open **Smart EPG Matching** for a playlist item to retrieve and compare actual schedules, select the preferred mapping and set ordered fallbacks. Locking pins the selected identity. Custom XMLTV requires a URL or file and an exact channel ID. The service validates schedule presence, and the operator reviews whether the station and feed are correct.
 5. Use **Deployments** to choose a unique slug, validate, and publish. The Activity Logs show when the worker has finished. Copy or scan the M3U link into the player. Edits to an already deployed playlist enqueue a release at the same URL. A failed generation retains the previous working files. To restore a previous release, select its version in Deployment History.
 
@@ -68,9 +68,9 @@ Container recreation preserves both named volumes. Avoid `docker compose down --
 
 ## Verification
 
-Run `npm ci && npm run lint && npm run build` for the frontend. Install `backend/requirements.txt` and `httpx==0.28.1`, then run `python -m unittest discover -s tests -v`. CI also builds and starts the Compose stack.
+Run `npm ci && npm run lint && npm run build` for the frontend, and `npm run test:frontend` for the programme-selection regression tests. Install `backend/requirements.txt` and `httpx==0.28.1`, then run `python -m unittest discover -s tests -v`. CI also builds and starts the Compose stack.
 
-The application targets small LAN deployments. Sustained 200–500 channel capacity has yet to be benchmarked. Discovery EPG sweeps currently check up to 100 matching feeds per job. Some provider adapters offer fewer than seven days. The source grabber is pinned, so refreshing the catalogs does not update the upstream adapter definitions.
+The application targets small LAN deployments. Sustained 500+ channel stream sweeps should use the background worker and are intentionally bounded by the configured probe concurrency and timeout. Discovery totals and “select all matching results” cover every page, and filtered bulk jobs keep running after the browser closes because they are executed by the worker. Some provider adapters offer fewer than seven days. The source grabber is pinned, so refreshing the catalogs does not update the upstream adapter definitions.
 
 ## Upstream attribution
 

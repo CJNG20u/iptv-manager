@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import engine, schedules
+from . import discovery, engine, schedules
 from .jobs import enqueue, record_probe, selected_stream, update
 from .network import download
 from .playlist import ASSETS, import_m3u, render
@@ -75,25 +75,7 @@ def channel_or_404(db, key):
 
 
 def with_epg(db, ch, start):
-    feed = ch.get("sourceFeedId") or ch["id"]
-    choices = schedules.mappings(feed)
-    config = ch.get("epgOverride") or {}
-    schedule, provider, fetched = schedules.selected(db, ch, {}, "automatic", start, schedules.window(start, 3))
-    hours = round(sum((engine.xmltv_time(entry.attrib["stop"]) - slot).total_seconds()
-                      for slot, entry in schedule.items()) / 3600, 1)
-    mapping = next((row for site, row in choices if site == provider), None)
-    key = mapping.get("site_id") if mapping is not None else config.get("providerChannelId")
-    full_id = schedules.identity(provider, key, feed) if mapping is not None else config.get("selectedSuggestionId")
-    full_dates = len(engine.schedule_days(schedule, start)) == 3
-    status = "verified" if schedule else "not_tested" if choices else "missing"
-    return {**ch, "epgStatus": status, "potentialEpg": bool(choices), "xmltvChannelId": feed,
-            "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
-            "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
-            "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
-                                  providerName=provider, xmltvId=feed, timezone=ch["feed"]["timezone"],
-                                  timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"], coverageHours=hours,
-                                  matchConfidence=100 if mapping is not None else 0,
-                                  status="verified", lastFetchedAt=fetched)] if provider else []}
+    return discovery.with_epg(db, ch, start)
 
 
 @app.get(API + "/channels/{cid}")
@@ -150,60 +132,32 @@ def state():
 
 
 def catalog_query(db, countries="", q="", category="All", language="All", scope="All",
-                  stream_status="All", epg_status="All", resolution="All", page=0, limit=50):
-    clauses, values = ["1=1"], []
-    country_codes = countries.split(",")[:250] if countries else []
-    if country_codes:
-        clauses.append("c.country IN (" + ",".join("?" for _ in country_codes) + ")")
-        values.extend(country_codes)
-    if q:
-        clauses.append("instr(lower(c.name || ' ' || c.id), lower(?))>0")
-        values.append(q[:200])
-    for key, value in (("resolution", resolution),
-                       ("scope", scope), ("streamStatus", "All" if stream_status == "available" else stream_status)):
-        if value != "All":
-            clauses.append(f"json_extract(COALESCE(d.body,c.body), '$.{key}')=?")
-            values.append(value)
-    if category != "All":
-        clauses.append("(json_extract(c.body,'$.category')=? OR EXISTS (SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
-        values.extend([category, category])
-    if stream_status == "available":
-        clauses.append("json_array_length(json_extract(COALESCE(d.body,c.body),'$.streams'))>0")
-    if language != "All":
-        clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
-        values.append(language)
-    where = " AND ".join(clauses)
-    query = ("SELECT COALESCE(d.body,c.body) FROM catalog c "
-             "LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id WHERE " + where +
-             " ORDER BY c.name,c.id")
-    start = engine.now()
-    if epg_status == "All":
-        rows = db.execute(query + " LIMIT ? OFFSET ?", (*values, limit+1, page*limit))
-        matches = [with_epg(db, json.loads(row[0]), start) for row in rows]
-    else:
-        matches = []
-        skipped = 0
-        for row in db.execute(query, values):
-            ch = with_epg(db, json.loads(row[0]), start)
-            allowed = ch.get("potentialEpg") if epg_status == "potential" else ch["epgStatus"] == (
-                "verified" if epg_status == "has_epg" else epg_status)
-            if allowed:
-                if skipped < page * limit:
-                    skipped += 1
-                    continue
-                matches.append(ch)
-                if len(matches) > limit:
-                    break
-    return {"channels": matches[:limit], "more": len(matches) > limit}
+                  stream_status="All", epg_status="All", resolution="All", page=0, limit=50,
+                  include_international=False):
+    return discovery.query(db, dict(countries=countries, q=q, category=category, language=language,
+                                    scope=scope, stream_status=stream_status, epg_status=epg_status,
+                                    resolution=resolution, include_international=include_international),
+                           page, limit)
 
 
 @app.get(API + "/catalog")
 def discover(countries: str = "", q: str = "", category: str = "All", language: str = "All",
              scope: str = "All", stream_status: str = "All", epg_status: str = "All",
-             resolution: str = "All", page: int = 0):
+             resolution: str = "All", include_international: bool = False, page: int = 0):
     with database() as db:
         return catalog_query(db, countries, q, category, language, scope, stream_status, epg_status,
-                             resolution, max(0, min(page, 2000)))
+                             resolution, max(0, min(page, 2000)), include_international=include_international)
+
+
+@app.get(API + "/catalog/ids")
+def discover_ids(countries: str = "", q: str = "", category: str = "All", language: str = "All",
+                 scope: str = "All", stream_status: str = "All", epg_status: str = "All",
+                 resolution: str = "All", include_international: bool = False):
+    with database() as db:
+        result = discovery.ids(db, dict(countries=countries, q=q, category=category, language=language,
+                                        scope=scope, stream_status=stream_status, epg_status=epg_status,
+                                        resolution=resolution, include_international=include_international))
+    return {"ids": result, "total": len(result)}
 
 
 @app.get(API + "/backup")
@@ -451,15 +405,22 @@ def create_job(value: dict):
     kind = value.get("type")
     with database() as db:
         ids = value.get("ids", [])
-        if kind == "channel_discovery":
+        filters = value.get("filters")
+        if filters is not None and not isinstance(filters, dict):
+            raise HTTPException(422, "Invalid discovery filters")
+        if kind == "channel_discovery" and not ids and not filters:
             result = catalog_query(db, countries=",".join(value.get("countries", [])),
-                                   category=value.get("category", "All"), epg_status="potential", limit=100)
+                                   category=value.get("category", "All"), epg_status="potential")
             ids = [ch["id"] for ch in result["channels"]]
-        if kind not in {"channel_discovery", "epg_retrieval", "smart_epg_matching", "stream_validation", "catalog_refresh"}:
+        if kind not in {"channel_discovery", "epg_retrieval", "smart_epg_matching", "stream_validation",
+                        "find_working_channels", "catalog_refresh"}:
             raise HTTPException(422, "Unsupported job type")
-        if not isinstance(ids, list) or len(ids) > 500 or any(not isinstance(cid, str) for cid in ids):
-            raise HTTPException(422, "Job supports up to 500 feed IDs")
-        return enqueue(db, kind, value.get("title", "Refresh"), {"ids": list(dict.fromkeys(ids))})
+        if not isinstance(ids, list) or len(ids) > 100000 or any(not isinstance(cid, str) for cid in ids):
+            raise HTTPException(422, "Job supports up to 100000 selected feed IDs")
+        if not ids and not filters and kind != "catalog_refresh":
+            raise HTTPException(422, "Select at least one feed or provide discovery filters")
+        return enqueue(db, kind, value.get("title", "Refresh"),
+                       {"ids": list(dict.fromkeys(ids)), "filters": filters})
 
 
 @app.delete(API + "/jobs/{jid}")

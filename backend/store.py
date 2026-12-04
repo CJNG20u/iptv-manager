@@ -32,7 +32,9 @@ def initialize():
             kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id)
         );
         CREATE TABLE IF NOT EXISTS catalog (
-            id TEXT PRIMARY KEY, country TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL
+            id TEXT PRIMARY KEY, country TEXT NOT NULL, name TEXT NOT NULL,
+            feed_countries TEXT NOT NULL DEFAULT '', feed_international INTEGER NOT NULL DEFAULT 0,
+            body TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS catalog_country_name ON catalog(country, name, id);
         CREATE TABLE IF NOT EXISTS schedules (
@@ -48,6 +50,15 @@ def initialize():
             PRIMARY KEY(deployment, version)
         );
         """)
+        # Existing installations predate feed-level broadcast metadata. Keep all
+        # rows and documents intact; the worker repopulates these columns on the
+        # next catalog refresh.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(catalog)")}
+        if "feed_countries" not in columns:
+            db.execute("ALTER TABLE catalog ADD COLUMN feed_countries TEXT NOT NULL DEFAULT ''")
+        if "feed_international" not in columns:
+            db.execute("ALTER TABLE catalog ADD COLUMN feed_international INTEGER NOT NULL DEFAULT 0")
+        db.execute("CREATE INDEX IF NOT EXISTS catalog_feed_countries ON catalog(feed_countries)")
 
 
 def put(db, kind, value, key=None):
@@ -67,6 +78,11 @@ def collect(db, kind):
 def channel(db, key):
     value = get(db, "channel", key)
     if value:
+        feed = value.get("sourceFeedId") or value.get("id")
+        row = db.execute("SELECT body FROM catalog WHERE id=?", (feed,)).fetchone()
+        if row and not (value.get("feed") or {}).get("countryCodes"):
+            upstream = json.loads(row[0])
+            value["feed"] = {**upstream.get("feed", {}), **value.get("feed", {})}
         return value
     row = db.execute("SELECT body FROM catalog WHERE id=?", (key,)).fetchone()
     return json.loads(row[0]) if row else None

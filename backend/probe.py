@@ -10,8 +10,9 @@ from .store import timestamp
 def media_packets(sample, timeout):
     """Inspect bytes already downloaded through the SSRF-protected transport."""
     try:
+        container = "mov" if sample[4:8] in {b"ftyp", b"styp", b"moof", b"sidx"} else "mpegts"
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts",
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", container,
              "-probesize", "262144", "-analyzeduration", "1000000", "-show_entries",
              "packet=stream_index", "-of", "json", "pipe:0"],
             input=sample, capture_output=True, timeout=max(0.1, min(timeout, 3)), check=False,
@@ -28,7 +29,7 @@ def probe(source, timeout=8):
     if not url.startswith(("http://", "https://")):
         return {**result, "status": "unsupported"}
     try:
-        for _ in range(3):
+        for _ in range(4):
             remaining = timeout - (monotonic() - started)
             if remaining <= 0:
                 raise TimeoutError
@@ -37,7 +38,12 @@ def probe(source, timeout=8):
                 if len(data) >= 188 * 4 and all(data[i * 188] == 0x47 for i in range(4)):
                     if media_packets(data, timeout - (monotonic() - started)):
                         result["status"] = "verified"
-                elif data[4:8] == b"ftyp" or b"<MPD" in data[:1024]:
+                elif data[4:8] in {b"ftyp", b"styp", b"moof", b"sidx"}:
+                    # A playable fragmented MP4 needs real packets, not just an
+                    # HTTP 200 response.
+                    result["status"] = ("verified" if media_packets(
+                        data, timeout - (monotonic() - started)) else "reachable")
+                elif b"<MPD" in data[:1024]:
                     result["status"] = "reachable"
                 else:
                     result["status"] = "unsupported"

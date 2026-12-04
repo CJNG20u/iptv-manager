@@ -289,6 +289,28 @@ export const Settings: React.FC = () => {
 
         {/* Default Smart EPG Matching Mode */}
         <div className="pt-5 border-t border-neutral-200 dark:border-[#242930] space-y-3">
+          <label className="flex items-start gap-3 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={settings.includeInternationalFeeds}
+              onChange={(e) => updateSettings({ includeInternationalFeeds: e.target.checked })}
+              className="mt-0.5 w-4 h-4 rounded accent-emerald-600"
+            />
+            <span>
+              <span className="block text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
+                Include international feeds by default
+              </span>
+              <span className="block text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                Disabled by default. Discovery always filters by the feed's actual IPTV-org broadcast country.
+                Enable this to deliberately widen results beyond the selected countries and include
+                region-only international feeds.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        {/* Default Smart EPG Matching Mode */}
+        <div className="pt-5 border-t border-neutral-200 dark:border-[#242930] space-y-3">
           <div>
             <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
               Default Smart EPG Matching Mode

@@ -184,6 +184,13 @@ export interface ChannelFeed {
   feedId: string;
   feedName: string;
   regionLabel: string;
+  countryCode?: string;
+  countryName?: string;
+  countryFlag?: string;
+  countryCodes?: string[];
+  regionCodes?: string[];
+  broadcastArea?: string[];
+  isInternational?: boolean;
   timezone: string;
   timezoneOffsetHours: number;
   isPrimary: boolean;
@@ -214,6 +221,12 @@ export interface Channel {
   epgProviders: EpgProviderMatch[];
   xmltvChannelId: string;
   scheduleDurationHours: number; // 0 if missing
+  currentProgramme?: EpgProgramme | null;
+  upcomingProgramme?: EpgProgramme | null;
+  hasCurrentProgramme?: boolean;
+  hasUpcomingProgramme?: boolean;
+  scheduleStartTime?: string | null;
+  scheduleEndTime?: string | null;
   lastValidatedAt?: string;
   epgIssue?: 'none' | 'missing' | 'incomplete_gaps' | 'timezone_mismatch';
   // Smart EPG Matching state at channel level
@@ -300,6 +313,7 @@ export interface Deployment {
 export type JobType =
   | 'channel_discovery'
   | 'stream_validation'
+  | 'find_working_channels'
   | 'epg_retrieval'
   | 'deployment_refresh'
   | 'playlist_validation'
@@ -359,6 +373,7 @@ export interface AppSettings {
   autoRefreshIntervalHours: RefreshIntervalHours;
   streamValidationTimeoutSec: number;
   concurrentValidationLimit: number;
+  includeInternationalFeeds: boolean;
   epgMatchingMode: EpgMatchingMode;
   authEnabled: boolean;
   authUsername: string;

@@ -44,4 +44,7 @@ export const apiClient = {
   validatePlaylist(playlist: Playlist, _channelMap: Record<string, Channel>) {
     return request<PlaylistValidationReport>(`/playlists/${id(playlist.id)}/validate`, 'POST', {});
   },
+  matchingIds(query: string) {
+    return request<{ ids: string[]; total: number }>(`/catalog/ids?${query}`);
+  },
 };

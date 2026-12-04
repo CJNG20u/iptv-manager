@@ -25,10 +25,11 @@ import {
   StreamStatusIndicator,
   formatChannelProviderLabel,
   formatClockTime,
+  formatRelativeTime,
 } from '../components/ChannelVisuals';
 import { useApp } from '../context/AppContext';
-import { getCurrentAndNextProgramme } from '../services/programmes';
-import { request } from '../services/apiClient';
+import { getChannelCurrentAndNext } from '../services/programmes';
+import { apiClient, request } from '../services/apiClient';
 import {
   Channel,
   ChannelCategory,
@@ -53,8 +54,10 @@ export const DiscoverChannels: React.FC = () => {
     runBulkStreamValidation,
     runFindMissingEpgJob,
     runDiscoverChannelsWithEpgJob,
+    runFindWorkingChannelsWithEpg,
     setSelectedPlaylistId,
     setActivePage,
+    settings,
     pushToast,
   } = useApp();
 
@@ -69,6 +72,7 @@ export const DiscoverChannels: React.FC = () => {
   const [selectedEpgFilter, setSelectedEpgFilter] = useState<'All' | 'potential' | 'has_epg' | EpgStatus>('All');
   const [selectedStreamFilter, setSelectedStreamFilter] = useState<'All' | 'available' | StreamStatus>('All');
   const [selectedScope, setSelectedScope] = useState<'All' | ChannelScope>('All');
+  const [includeInternational, setIncludeInternational] = useState(settings.includeInternationalFeeds);
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
 
   // Selection & modals
@@ -86,14 +90,17 @@ export const DiscoverChannels: React.FC = () => {
   const countryBtnRef = useRef<HTMLDivElement | null>(null);
 
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [total, setTotal] = useState(0);
   const [more, setMore] = useState(false);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [selectAllLoading, setSelectAllLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const query = new URLSearchParams({
     q: searchQuery.trim(), countries: selectedCountries.join(','), category: selectedCategory,
     language: selectedLanguage, resolution: selectedResolution, scope: selectedScope,
     stream_status: selectedStreamFilter, epg_status: selectedEpgFilter,
+    include_international: String(includeInternational),
   }).toString();
   const completedJobs = jobs.filter(j => j.status === 'completed').map(j => j.id).join(',');
   useEffect(() => setPage(0), [query]);
@@ -101,14 +108,15 @@ export const DiscoverChannels: React.FC = () => {
     let current = true;
     setLoading(true);
     setLoadError('');
-    request<{ channels: Channel[]; more: boolean }>(`/catalog?${query}&page=${page}`)
+    request<{ channels: Channel[]; more: boolean; total: number }>(`/catalog?${query}&page=${page}`)
       .then(result => {
         if (!current) return;
         setChannels(result.channels);
         setMore(result.more);
+        setTotal(result.total ?? result.channels.length);
         rememberChannels(result.channels);
       })
-      .catch(error => { if (current) { setChannels([]); setLoadError(error.message); } })
+      .catch(error => { if (current) { setChannels([]); setTotal(0); setLoadError(error.message); } })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
   }, [query, page, completedJobs, rememberChannels]);
@@ -118,9 +126,18 @@ export const DiscoverChannels: React.FC = () => {
   const countryChannelCounts: Record<string, number> = {};
   for (const ch of channels) countryChannelCounts[ch.countryCode] = (countryChannelCounts[ch.countryCode] || 0) + 1;
   const filteredChannels = channels;
+  const pageStart = total === 0 ? 0 : page * 50 + 1;
+  const pageEnd = page * 50 + filteredChannels.length;
+  const activeFilters = {
+    q: searchQuery.trim(), countries: selectedCountries, category: selectedCategory,
+    language: selectedLanguage, resolution: selectedResolution, scope: selectedScope,
+    stream_status: selectedStreamFilter, epg_status: selectedEpgFilter,
+    include_international: includeInternational,
+  };
 
   const activeDiscoveryJob = jobs.find(
-    (j) => j.type === 'channel_discovery' && j.status === 'running'
+    (j) => ['channel_discovery', 'stream_validation', 'find_working_channels', 'epg_retrieval'].includes(j.type)
+      && j.status === 'running'
   );
 
   const toggleCountry = (code: string) => {
@@ -153,6 +170,19 @@ export const DiscoverChannels: React.FC = () => {
     });
   };
 
+  const handleSelectAllMatching = async () => {
+    setSelectAllLoading(true);
+    try {
+      const result = await apiClient.matchingIds(query);
+      setSelectedIds(new Set(result.ids));
+      pushToast(`Selected all ${result.ids.length} matching feeds`, 'success');
+    } catch (error) {
+      pushToast('Could not select matching feeds', 'error', error instanceof Error ? error.message : String(error));
+    } finally {
+      setSelectAllLoading(false);
+    }
+  };
+
   const handleSelectEntireCategory = (cat: ChannelCategory) => {
     const matching = channels.filter(
       (c) =>
@@ -170,7 +200,17 @@ export const DiscoverChannels: React.FC = () => {
 
   const handleFindChannelsWithEpg = () => {
     setSelectedEpgFilter('verified');
-    runDiscoverChannelsWithEpgJob(selectedCountries, selectedCategory);
+    runDiscoverChannelsWithEpgJob(selectedCountries, selectedCategory,
+      { ...activeFilters, epg_status: 'potential' });
+  };
+
+  const handleFindWorkingChannels = () => {
+    runFindWorkingChannelsWithEpg(
+      activeFilters,
+      `Find working channels with EPG in ${total || 'matching'} feeds`
+    );
+    setSelectedEpgFilter('verified');
+    setSelectedStreamFilter('verified');
   };
 
   const resetFilters = () => {
@@ -182,6 +222,7 @@ export const DiscoverChannels: React.FC = () => {
     setSelectedEpgFilter('All');
     setSelectedStreamFilter('All');
     setSelectedScope('All');
+    setIncludeInternational(false);
   };
 
   const hasActiveFilters =
@@ -192,7 +233,8 @@ export const DiscoverChannels: React.FC = () => {
     selectedResolution !== 'All' ||
     selectedEpgFilter !== 'All' ||
     selectedStreamFilter !== 'All' ||
-    selectedScope !== 'All';
+    selectedScope !== 'All' ||
+    includeInternational;
 
   const handleSingleTestStream = async (ch: Channel) => {
     setTestingChannelId(ch.id);
@@ -248,6 +290,14 @@ export const DiscoverChannels: React.FC = () => {
           >
             <SearchCheck className="w-4 h-4" />
             <span>Find Channels with EPG</span>
+          </button>
+          <button
+            onClick={handleFindWorkingChannels}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border border-emerald-600/50 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/10 transition-colors whitespace-nowrap"
+            title="Validate both verified schedule availability and actual stream playback for the active filters"
+          >
+            <Play className="w-4 h-4" />
+            <span>Find Working Channels with EPG</span>
           </button>
 
           {/* View Switcher */}
@@ -496,10 +546,12 @@ export const DiscoverChannels: React.FC = () => {
             <option value="available">Has stream URL</option>
             <option value="verified">Stream verified</option>
             <option value="reachable">Reachable, playback unverified</option>
+            <option value="failed">Failed streams</option>
             <option value="timeout">Timeout</option>
             <option value="unsupported">Unsupported format</option>
             <option value="authentication_required">Authentication required</option>
             <option value="unavailable">Stream unavailable</option>
+            <option value="untested">Untested streams</option>
             <option value="not_tested">Not tested</option>
           </select>
 
@@ -519,6 +571,16 @@ export const DiscoverChannels: React.FC = () => {
               </button>
             ))}
           </div>
+
+          <label className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-lg border border-neutral-200 dark:border-[#2A3038] text-neutral-700 dark:text-neutral-300 cursor-pointer select-none whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={includeInternational}
+              onChange={(event) => setIncludeInternational(event.target.checked)}
+              className="w-3.5 h-3.5 rounded accent-emerald-600"
+            />
+            <span>Include international feeds</span>
+          </label>
 
           <div className="flex-1" />
 
@@ -572,7 +634,7 @@ export const DiscoverChannels: React.FC = () => {
 
       {/* Results Summary Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-600 dark:text-neutral-400">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <label className="inline-flex items-center gap-2 cursor-pointer select-none">
             <input
               type="checkbox"
@@ -581,12 +643,21 @@ export const DiscoverChannels: React.FC = () => {
               className="w-4 h-4 rounded border-neutral-300 dark:border-[#3A424D] accent-emerald-600"
             />
             <span className="font-medium text-neutral-800 dark:text-neutral-200">
-              Select all filtered ({filteredChannels.length})
+              Select current page ({filteredChannels.length})
             </span>
           </label>
+          <button
+            type="button"
+            onClick={handleSelectAllMatching}
+            disabled={selectAllLoading || total === 0}
+            className="font-medium text-emerald-700 dark:text-emerald-400 hover:underline disabled:opacity-50 whitespace-nowrap"
+          >
+            {selectAllLoading ? 'Loading matching feeds…' : `Select all ${total} matching results`}
+          </button>
           <span className="text-neutral-300 dark:text-neutral-700">·</span>
           <span className="tabular-nums">
-            {loading ? 'Loading catalog…' : loadError || `Page ${page + 1} · ${filteredChannels.length} feeds`}
+            {loading ? 'Loading catalog…' : loadError ||
+              (total > 0 ? `Showing ${pageStart}–${pageEnd} of ${total} feeds · Page ${page + 1}` : 'No matching feeds')}
           </span>
         </div>
 
@@ -612,10 +683,25 @@ export const DiscoverChannels: React.FC = () => {
         )}
       </div>
 
-      {/* Empty State */}
-      <div className="flex justify-end gap-3 text-xs">
-        <button disabled={page === 0 || loading} onClick={() => setPage(page - 1)}>Previous</button>
-        <button disabled={!more || loading} onClick={() => setPage(page + 1)}>Next</button>
+      {/* Pagination & filtered bulk actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={total === 0}
+            onClick={() => runBulkStreamValidation([], `Validate ${total} filtered feeds`, activeFilters)}
+            className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830] disabled:opacity-40"
+          >
+            Test all {total} filtered feeds
+          </button>
+          <span className="text-neutral-400 dark:text-neutral-500">
+            Background validation keeps running when you change pages or close this browser.
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <button disabled={page === 0 || loading} onClick={() => setPage(page - 1)}>Previous</button>
+          <button disabled={!more || loading} onClick={() => setPage(page + 1)}>Next</button>
+        </div>
       </div>
       {filteredChannels.length === 0 ? (
         <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-12 text-center">
@@ -654,8 +740,12 @@ export const DiscoverChannels: React.FC = () => {
                 {filteredChannels.map((ch) => {
                   const isSelected = selectedIds.has(ch.id);
                   const progs = programmesByChannel[ch.id] ?? [];
-                  const { current, next } = getCurrentAndNextProgramme(progs);
+                  const { current, next } = getChannelCurrentAndNext(ch, progs);
                   const providerLabel = formatChannelProviderLabel(ch);
+                  const feedFlag = ch.feed.countryFlag || ch.countryFlag;
+                  const feedCountry = ch.feed.countryName || ch.countryName;
+                  const feedRegion = [feedCountry, ch.feed.regionLabel].filter(Boolean).join(' · ');
+                  const foreignFeed = Boolean(ch.feed.countryCode && ch.feed.countryCode !== ch.countryCode);
 
                   return (
                     <tr
@@ -700,12 +790,20 @@ export const DiscoverChannels: React.FC = () => {
                         </button>
                       </td>
 
-                      {/* Country / Category / Lang / Res */}
+                      {/* Feed country / channel parent / category / lang / res */}
                       <td className="py-3 px-3 align-middle">
                         <div className="text-xs text-neutral-800 dark:text-neutral-200 whitespace-nowrap">
-                          <span>{ch.countryFlag}</span>{' '}
-                          <span className="font-medium">{ch.countryName}</span>
-                          <span className="text-neutral-400 mx-1.5">·</span>
+                          <span>{feedFlag}</span>{' '}
+                          <span className="font-medium">Feed: {feedRegion || 'Unknown region'}</span>
+                          {foreignFeed && (
+                            <span className="ml-1.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                              international
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
+                          <span>{ch.countryFlag} {ch.countryName}</span>
+                          <span className="mx-1.5">·</span>
                           <span>{ch.category}</span>
                         </div>
                         <div className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400 whitespace-nowrap font-mono tabular-nums">
@@ -721,6 +819,11 @@ export const DiscoverChannels: React.FC = () => {
                       <td className="py-3 px-3 align-middle">
                         <div className="flex flex-col gap-1">
                           <StreamStatusIndicator status={ch.streamStatus} />
+                          {ch.lastValidatedAt && (
+                            <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
+                              Tested {formatRelativeTime(ch.lastValidatedAt)}
+                            </span>
+                          )}
                           <div className="flex flex-wrap items-center gap-1.5">
                             <EpgStatusIndicator status={ch.epgStatus} />
                             {providerLabel !== 'None' && (
@@ -744,7 +847,7 @@ export const DiscoverChannels: React.FC = () => {
                       </td>
 
                       {/* Current & Next Programme */}
-                      <td className="py-3 px-3 align-middle max-w-[260px]">
+                      <td className="py-3 px-3 align-middle max-w-[280px]">
                         {current ? (
                           <div className="space-y-0.5">
                             <p className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
@@ -761,6 +864,30 @@ export const DiscoverChannels: React.FC = () => {
                                 {next.title}
                               </p>
                             )}
+                          </div>
+                        ) : next ? (
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                              No programme airing now
+                            </p>
+                            <p className="text-xs text-neutral-700 dark:text-neutral-300 truncate">
+                              <span className="font-mono tabular-nums mr-1.5">
+                                Next {formatClockTime(next.startTime)}
+                              </span>
+                              {next.title}
+                            </p>
+                            <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                              Verified future schedule
+                            </p>
+                          </div>
+                        ) : ch.scheduleDurationHours > 0 || ch.epgStatus === 'verified' ? (
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                              Verified guide available
+                            </p>
+                            <p className="text-[11px] text-neutral-400 dark:text-neutral-500">
+                              No current or upcoming programme in the cached window
+                            </p>
                           </div>
                         ) : (
                           <p className="text-xs text-neutral-400 dark:text-neutral-500">
@@ -838,8 +965,11 @@ export const DiscoverChannels: React.FC = () => {
           {filteredChannels.map((ch) => {
             const isSelected = selectedIds.has(ch.id);
             const progs = programmesByChannel[ch.id] ?? [];
-            const { current, next } = getCurrentAndNextProgramme(progs);
+            const { current, next } = getChannelCurrentAndNext(ch, progs);
             const providerLabel = formatChannelProviderLabel(ch);
+            const feedFlag = ch.feed.countryFlag || ch.countryFlag;
+            const feedCountry = ch.feed.countryName || ch.countryName;
+            const feedRegion = [feedCountry, ch.feed.regionLabel].filter(Boolean).join(' · ');
 
             return (
               <div
@@ -868,7 +998,10 @@ export const DiscoverChannels: React.FC = () => {
                           {ch.name}
                         </h3>
                         <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                          {ch.countryFlag} {ch.countryName} · {ch.category} · {ch.resolution}
+                          {feedFlag} Feed: {feedRegion} · {ch.category} · {ch.resolution}
+                        </p>
+                        <p className="text-[11px] text-neutral-400 dark:text-neutral-500 truncate">
+                          Channel: {ch.countryFlag} {ch.countryName}
                         </p>
                       </div>
                     </button>
@@ -899,7 +1032,14 @@ export const DiscoverChannels: React.FC = () => {
 
                   {/* Statuses */}
                   <div className="mt-3 pt-3 border-t border-neutral-100 dark:border-[#22272E] flex flex-wrap items-center justify-between gap-2">
-                    <StreamStatusIndicator status={ch.streamStatus} />
+                    <div className="flex flex-col gap-0.5">
+                      <StreamStatusIndicator status={ch.streamStatus} />
+                      {ch.lastValidatedAt && (
+                        <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
+                          Tested {formatRelativeTime(ch.lastValidatedAt)}
+                        </span>
+                      )}
+                    </div>
                     <EpgStatusIndicator status={ch.epgStatus} />
                   </div>
                   {ch.epgMatchStatus && (
@@ -930,6 +1070,22 @@ export const DiscoverChannels: React.FC = () => {
                           </p>
                         )}
                       </>
+                    ) : next ? (
+                      <>
+                        <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                          No programme airing now
+                        </p>
+                        <p className="mt-0.5 text-xs text-neutral-700 dark:text-neutral-300 truncate">
+                          Next {formatClockTime(next.startTime)} · {next.title}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-emerald-700 dark:text-emerald-400">
+                          Verified future schedule
+                        </p>
+                      </>
+                    ) : ch.scheduleDurationHours > 0 || ch.epgStatus === 'verified' ? (
+                      <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                        Verified guide · no current or upcoming programme in the cached window
+                      </p>
                     ) : (
                       <p className="text-xs text-neutral-400 dark:text-neutral-500">
                         No verified EPG schedule available
@@ -997,6 +1153,16 @@ export const DiscoverChannels: React.FC = () => {
               className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/15 text-neutral-100 transition-colors whitespace-nowrap"
             >
               Test Streams
+            </button>
+            <button
+              onClick={() => runFindWorkingChannelsWithEpg(
+                { ...activeFilters, epg_status: 'All', stream_status: 'All' },
+                `Find working channels with EPG among ${selectedArray.length} selected`,
+                selectedArray
+              )}
+              className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/15 text-neutral-100 transition-colors whitespace-nowrap"
+            >
+              Find Working + EPG
             </button>
             <button
               onClick={() => runFindMissingEpgJob(selectedArray, `Find EPG for ${selectedArray.length} Channels`)}

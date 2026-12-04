@@ -25,8 +25,35 @@ def resolution(value):
     return value if value in RESOLUTIONS else "Unknown"
 
 
+def broadcast_countries(areas, valid):
+    """Extract country codes from IPTV-org broadcast areas.
+
+    ``c/XX`` is a national area, ``s/XX-...`` a subdivision and
+    ``ct/XX...`` a cable/satellite territory. Region-only ``r/...``
+    entries are international and deliberately do not identify a country.
+    """
+    codes = []
+    for area in areas:
+        if area.startswith("c/"):
+            code = area[2:]
+        elif area.startswith(("s/", "ct/")):
+            code = area.split("/", 1)[1].split("-", 1)[0][:2]
+        else:
+            continue
+        if code in valid and code not in codes:
+            codes.append(code)
+    return codes
+
+
 def make_channel(cid, name, sources, **metadata):
     country = metadata.get("country", {})
+    feed_country = metadata.get("feedCountry")
+    if feed_country is None:
+        feed_country = country
+    if "feedCountryCodes" in metadata:
+        feed_codes = metadata.get("feedCountryCodes") or []
+    else:
+        feed_codes = [feed_country.get("code")] if feed_country.get("code") else []
     timezone = metadata.get("timezone", "UTC")
     try:
         offset = datetime.now(ZoneInfo(timezone)).utcoffset().total_seconds() / 3600
@@ -36,9 +63,15 @@ def make_channel(cid, name, sources, **metadata):
                 logoUrl=metadata.get("logo"), countryCode=country.get("code", ""),
                 countryName=country.get("name", "Unknown"), countryFlag=country.get("flag", ""),
                 category=metadata.get("category", "General"), language=metadata.get("language", ""),
-                scope=metadata.get("scope", "unknown"), feed=dict(feedId=cid, feedName=metadata.get("feed", ""),
-                regionLabel=metadata.get("feed", ""), timezone=timezone, timezoneOffsetHours=offset,
-                isPrimary=metadata.get("primary", True)), resolution=sources[0]["resolution"] if sources else "Unknown",
+                scope=metadata.get("scope", "unknown"), feed=dict(
+                    feedId=cid, feedName=metadata.get("feed", ""), regionLabel=metadata.get("feed", ""),
+                    countryCode=feed_country.get("code", ""), countryName=feed_country.get("name", "Unknown"),
+                    countryFlag=feed_country.get("flag", ""), countryCodes=feed_codes,
+                    regionCodes=metadata.get("feedRegions", []),
+                    broadcastArea=metadata.get("feedBroadcastArea", []),
+                    isInternational=bool(metadata.get("feedInternational", not feed_codes)),
+                    timezone=timezone, timezoneOffsetHours=offset,
+                    isPrimary=metadata.get("primary", True)), resolution=sources[0]["resolution"] if sources else "Unknown",
                 streamStatus="not_tested", epgStatus="not_tested", selectedStreamId=sources[0]["id"] if sources else "",
                 streams=sources, selectedEpgProviderId=None, epgProviders=[], xmltvChannelId=cid,
                 scheduleDurationHours=0, provenance="verified_backend")
@@ -46,10 +79,11 @@ def make_channel(cid, name, sources, **metadata):
 
 def refresh():
     data = {name: json.loads(download(f"{BASE}{name}.json"))
-            for name in ("channels", "feeds", "streams", "categories", "countries", "languages", "logos")}
+            for name in ("channels", "feeds", "streams", "categories", "countries", "languages", "logos", "regions")}
     countries = {row["code"]: row for row in data["countries"]}
     languages = {row["code"]: row["name"] for row in data["languages"]}
     categories = {row["id"]: row["name"] for row in data["categories"]}
+    regions = {row["code"]: row["name"] for row in data["regions"]}
     channels = {row["id"]: row for row in data["channels"]}
     logos = {(row["channel"], row["feed"]): row["url"] for row in data["logos"] if row["in_use"]}
     streams = defaultdict(dict)
@@ -67,19 +101,30 @@ def refresh():
         if not item or item["is_nsfw"]:
             continue
         code = item["country"]
+        areas = feed.get("broadcast_area", [])
+        feed_codes = broadcast_countries(areas, countries)
+        primary = code if code in feed_codes else feed_codes[0] if feed_codes else ""
+        feed_country = countries.get(primary, {"code": "", "name": "International"})
+        feed_regions = [regions.get(area[2:], area[2:]) for area in areas if area.startswith("r/")]
         value = make_channel(f"{cid}@{fid}", item["name"], list(streams[cid, fid].values()),
                              country=countries.get(code, {"code": code}), feed=feed["name"],
+                             feedCountry=feed_country, feedCountryCodes=feed_codes,
+                             feedRegions=feed_regions, feedBroadcastArea=areas,
+                             feedInternational=not feed_codes,
                              timezone=next(iter(feed["timezones"]), "UTC"),
                              language=", ".join(languages.get(code, code) for code in feed["languages"]),
                              category=next((categories[c] for c in item["categories"] if c in categories), "General"),
-                             scope="national" if f"c/{code}" in feed["broadcast_area"] else
-                             "local" if any(a.startswith(("s/", "ct/")) for a in feed["broadcast_area"]) else "unknown",
+                             scope="national" if f"c/{code}" in areas else
+                             "local" if any(a.startswith(("s/", "ct/")) for a in areas) else "unknown",
                              logo=logos.get((cid, fid), logos.get((cid, None))), primary=feed["is_main"])
         value["categories"] = [categories[c] for c in item["categories"] if c in categories]
-        rows.append((value["id"], code, value["name"], json.dumps(value)))
+        rows.append((value["id"], code, value["name"], ",".join(feed_codes),
+                      int(not feed_codes), json.dumps(value)))
     with database() as db:
         db.execute("DELETE FROM catalog")
-        db.executemany("INSERT INTO catalog VALUES (?,?,?,?)", rows)
+        db.executemany("INSERT INTO catalog (id,country,name,feed_countries,feed_international,body) "
+                       "VALUES (?,?,?,?,?,?)", rows)
         put(db, "settings", {"refreshed": timestamp(), "countries": data["countries"],
-                            "categories": data["categories"], "languages": data["languages"]}, "catalog")
+                            "categories": data["categories"], "languages": data["languages"],
+                            "regions": data["regions"], "schemaVersion": 3}, "catalog")
     return len(rows)

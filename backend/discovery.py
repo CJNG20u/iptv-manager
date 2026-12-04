@@ -1,0 +1,179 @@
+"""Shared catalog filtering and EPG serialization for discovery and jobs."""
+import json
+import math
+
+from . import engine, schedules
+
+EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
+FAILED_STREAMS = ("unavailable", "timeout", "unsupported", "authentication_required")
+
+
+def feed_id(ch):
+    return ch.get("sourceFeedId") or ch["id"]
+
+
+def _programme_summary(schedule, cid, provider, start):
+    programmes = [schedules.programme(cid, schedule[slot], provider or "EPG")
+                  for slot in sorted(schedule)]
+    current = next((p for p in programmes
+                    if p["startTime"] <= start.isoformat() < p["endTime"]), None)
+    upcoming = next((p for p in programmes if p["startTime"] > start.isoformat()), None)
+    return programmes, current, upcoming
+
+
+def with_epg(db, ch, start):
+    feed = feed_id(ch)
+    choices = schedules.mappings(feed)
+    config = ch.get("epgOverride") or {}
+    schedule, provider, fetched = schedules.selected(
+        db, ch, {}, "automatic", start, schedules.window(start, 3))
+    programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider, start)
+    hours = round(sum((engine.xmltv_time(entry.attrib["stop"]) - slot).total_seconds()
+                      for slot, entry in schedule.items()) / 3600, 1)
+    mapping = next((row for site, row in choices if site == provider), None)
+    key = mapping.get("site_id") if mapping is not None else config.get("providerChannelId")
+    full_id = schedules.identity(provider, key, feed) if mapping is not None else config.get("selectedSuggestionId")
+    full_dates = len(engine.schedule_days(schedule, start)) == 3
+    status = "verified" if schedule else "not_tested" if choices else "missing"
+    return {**ch, "epgStatus": status, "potentialEpg": bool(choices), "xmltvChannelId": feed,
+            "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
+            "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
+            "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
+                                  providerName=provider, xmltvId=feed, timezone=ch["feed"]["timezone"],
+                                  timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"], coverageHours=hours,
+                                  matchConfidence=100 if mapping is not None else 0,
+                                  status="verified", lastFetchedAt=fetched)] if provider else [],
+            # Schedule coverage is intentionally independent from whether a
+            # programme is airing right now. A future-only guide is still valid.
+            "currentProgramme": current, "upcomingProgramme": upcoming,
+            "hasCurrentProgramme": bool(current), "hasUpcomingProgramme": bool(upcoming),
+            "scheduleStartTime": programmes[0]["startTime"] if programmes else None,
+            "scheduleEndTime": max((p["endTime"] for p in programmes), default=None)}
+
+
+def normalise(filters):
+    value = dict(filters or {})
+    countries = value.get("countries", "")
+    if isinstance(countries, str):
+        countries = [code.strip() for code in countries.split(",") if code.strip()]
+    value["countries"] = [str(code) for code in countries if code][:250]
+    for key, default in (("q", ""), ("category", "All"), ("language", "All"), ("scope", "All"),
+                         ("stream_status", "All"), ("epg_status", "All"), ("resolution", "All")):
+        value[key] = value.get(key) or default
+    value["include_international"] = bool(value.get("include_international", False))
+    return value
+
+
+def _where(filters):
+    f = normalise(filters)
+    clauses, values = ["1=1"], []
+    if f["countries"]:
+        if f["include_international"]:
+            # The explicit opt-in widens discovery beyond the selected feed
+            # countries instead of silently mixing foreign feeds into the
+            # default result set.
+            pass
+        else:
+            clauses.append("(" + " OR ".join(
+                "instr(','||c.feed_countries||',', ?)>0" for _ in f["countries"]) + ")")
+            values.extend(f",{code}," for code in f["countries"])
+    if not f["include_international"]:
+        clauses.append("c.feed_international=0")
+    if f["q"]:
+        clauses.append("instr(lower(c.name || ' ' || c.id), lower(?))>0")
+        values.append(f["q"][:200])
+    if f["resolution"] != "All":
+        clauses.append("json_extract(COALESCE(d.body,c.body), '$.resolution')=?")
+        values.append(f["resolution"])
+    if f["scope"] != "All":
+        clauses.append("json_extract(COALESCE(d.body,c.body), '$.scope')=?")
+        values.append(f["scope"])
+    if f["stream_status"] == "available":
+        clauses.append("json_array_length(json_extract(COALESCE(d.body,c.body),'$.streams'))>0")
+    elif f["stream_status"] == "failed":
+        clauses.append("json_extract(COALESCE(d.body,c.body),'$.streamStatus') IN (" +
+                       ",".join("?" for _ in FAILED_STREAMS) + ")")
+        values.extend(FAILED_STREAMS)
+    elif f["stream_status"] == "untested":
+        clauses.append("json_extract(COALESCE(d.body,c.body),'$.streamStatus')='not_tested'")
+    elif f["stream_status"] != "All":
+        clauses.append("json_extract(COALESCE(d.body,c.body), '$.streamStatus')=?")
+        values.append(f["stream_status"])
+    if f["category"] != "All":
+        clauses.append("(json_extract(c.body,'$.category')=? OR EXISTS "
+                       "(SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
+        values.extend([f["category"], f["category"]])
+    if f["language"] != "All":
+        clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
+        values.append(f["language"])
+    return " AND ".join(clauses), values, f
+
+
+def _rows(db, filters, limit=None, offset=0):
+    where, values, f = _where(filters)
+    sql = ("SELECT c.body, COALESCE(d.body,c.body) FROM catalog c "
+           "LEFT JOIN documents d ON d.kind='channel' AND d.id=c.id WHERE " + where +
+           " ORDER BY c.name,c.id")
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        values = [*values, limit, offset]
+    return db.execute(sql, values), values, f
+
+
+def _load(row):
+    ch = json.loads(row[1])
+    if not (ch.get("feed") or {}).get("countryCodes"):
+        upstream = json.loads(row[0])
+        ch["feed"] = {**upstream.get("feed", {}), **ch.get("feed", {})}
+    return ch
+
+
+def _count(db, filters):
+    where, values, _ = _where(filters)
+    return db.execute("SELECT COUNT(*) FROM catalog c LEFT JOIN documents d "
+                      "ON d.kind='channel' AND d.id=c.id WHERE " + where, values).fetchone()[0]
+
+
+def _allowed(ch, epg_status):
+    if epg_status == "potential":
+        return bool(ch.get("potentialEpg"))
+    if epg_status in {"verified", "has_epg"}:
+        return ch.get("epgStatus") == "verified"
+    return ch.get("epgStatus") == epg_status
+
+
+def query(db, filters, page=0, limit=50):
+    start = engine.now()
+    page = max(0, page)
+    f = normalise(filters)
+    if f["epg_status"] == "All":
+        total = _count(db, f)
+        rows, values, _ = _rows(db, f, limit, page * limit)
+        channels = [with_epg(db, _load(row), start) for row in rows]
+    else:
+        rows, _, _ = _rows(db, f)
+        matches = []
+        for row in rows:
+            ch = with_epg(db, _load(row), start)
+            if _allowed(ch, f["epg_status"]):
+                matches.append(ch)
+        total = len(matches)
+        channels = matches[page * limit:(page + 1) * limit]
+    pages = math.ceil(total / limit) if limit else 0
+    return {"channels": channels, "more": (page + 1) * limit < total, "total": total,
+            "page": page, "pageSize": limit, "pages": pages}
+
+
+def ids(db, filters, limit=None):
+    start = engine.now()
+    f = normalise(filters)
+    rows, _, _ = _rows(db, f)
+    out = []
+    for row in rows:
+        body = _load(row)
+        if f["epg_status"] != "All" and not _allowed(with_epg(db, body, start), f["epg_status"]):
+            continue
+        out.append(body["id"])
+        if limit and len(out) >= limit:
+            break
+    return out

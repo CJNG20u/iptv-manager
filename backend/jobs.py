@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from . import catalog, engine, schedules
+from . import catalog, discovery, engine, schedules
 from .playlist import render
 from .probe import probe
 from .store import channel, collect, database, get, initialize, put, timestamp
@@ -119,7 +119,7 @@ def refresh_schedules(job, pairs, days, start, mode="automatic"):
     return sorted(errors)
 
 
-def check_streams(job, pairs):
+def check_streams(job, pairs, *, all_streams=False, select_working=False):
     targets = {}
     with database() as db:
         prefs = get(db, "settings", "user") or {}
@@ -137,9 +137,16 @@ def check_streams(job, pairs):
                 put(db, "channel", ch)
             primary = item.get("preferredStreamId") or ch["selectedStreamId"]
             eligible = {primary, *item.get("fallbackStreamIds", [])}
-            for source in ch["streams"]:
-                if source["id"] in eligible:
-                    targets[cid, source["id"]] = source
+            if all_streams:
+                # Check the selected source first, then a bounded set of
+                # alternatives from the exact same feed. Failed sources stay in
+                # the catalog; nothing is deleted automatically.
+                ordered = sorted(ch["streams"], key=lambda source: source["id"] != primary)
+                sources = ordered[:10]
+            else:
+                sources = [source for source in ch["streams"] if source["id"] in eligible]
+            for source in sources:
+                targets[cid, source["id"]] = source
     timeout = max(2, min(int(prefs.get("streamValidationTimeoutSec", 8)), 30))
     concurrency = max(1, min(int(prefs.get("concurrentValidationLimit", 1)), 4))
     entries = list(targets.items())
@@ -150,6 +157,28 @@ def check_streams(job, pairs):
             futures = [executor.submit(probe, source, timeout) for _, source in batch]
             for ((cid, sid), _), future in zip(batch, futures):
                 record_probe(cid, sid, future.result())
+    if select_working:
+        seen = set()
+        with database() as db:
+            for (cid, _), _source in entries:
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                ch = channel(db, cid)
+                if not ch:
+                    continue
+                selected = next((source for source in ch["streams"]
+                                 if source["id"] == ch["selectedStreamId"]), None)
+                if selected and selected["status"] == "verified":
+                    continue
+                working = next((source for source in ch["streams"]
+                                if source["status"] == "verified"), None)
+                if working:
+                    ch["selectedStreamId"] = working["id"]
+                    ch["streamStatus"] = "verified"
+                    ch["lastValidatedAt"] = working.get("lastCheckedAt")
+                    put(db, "channel", ch)
+    return entries
 
 
 def record_probe(cid, sid, result):
@@ -238,20 +267,50 @@ def publish(job, deployment, playlist, pairs, start, failures):
     return f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
 
 
+def resolve_ids(db, args):
+    ids = args.get("ids") or []
+    if ids:
+        return ids
+    if args.get("filters"):
+        return discovery.ids(db, args["filters"])
+    return []
+
+
 def execute(job):
     args = job["args"]
     kind = job["type"]
     if kind == "catalog_refresh":
         return f"Indexed {catalog.refresh()} feeds"
-    if kind == "stream_validation":
+    if kind in {"stream_validation", "find_working_channels"}:
         with database() as db:
-            pairs = [(ch, {}) for cid in args["ids"] if (ch := channel(db, cid))]
-        check_streams(job, pairs)
-        return f"Checked {len(args['ids'])} feeds"
+            ids = resolve_ids(db, args)
+            pairs = [(ch, {}) for cid in ids if (ch := channel(db, cid))]
+        entries = check_streams(job, pairs, all_streams=kind == "find_working_channels",
+                                select_working=kind == "find_working_channels")
+        if kind != "find_working_channels":
+            return f"Checked {len(entries)} stream sources across {len(pairs)} feeds"
+        start = engine.now()
+        working = scheduled = both = 0
+        with database() as db:
+            for ch, _ in pairs:
+                current = channel(db, ch["id"]) or ch
+                source = next((s for s in current["streams"]
+                               if s["id"] == current["selectedStreamId"]), None)
+                playable = bool(source and source["status"] == "verified")
+                guide, _, _ = schedules.selected(db, current, {}, "automatic", start,
+                                                 schedules.window(start, 3))
+                has_schedule = bool(guide) and (
+                    engine.has_current_programme(guide, start) or any(slot > start for slot in guide))
+                working += playable
+                scheduled += has_schedule
+                both += playable and has_schedule
+        return (f"Checked {len(entries)} sources across {len(pairs)} feeds: {working} playable, "
+                f"{scheduled} with verified schedules, {both} with both")
     start = engine.now()
     if kind in {"epg_retrieval", "channel_discovery", "smart_epg_matching"}:
         with database() as db:
-            pairs = [(ch, {}) for cid in args["ids"] if (ch := channel(db, cid))]
+            ids = resolve_ids(db, args)
+            pairs = [(ch, {}) for cid in ids if (ch := channel(db, cid))]
         errors = refresh_schedules(job, pairs, 3, start)
         return "EPG retrieval finished" + (": " + ", ".join(errors) if errors else "")
     if kind == "deployment_refresh":
@@ -282,7 +341,9 @@ def schedule(db):
     meta = get(db, "settings", "catalog")
     last_catalog = db.execute("SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='catalog_refresh'").fetchone()[0]
     before = engine.now() - timedelta(hours=12 if meta else 0.25)
-    if not last_catalog or last_catalog < before.isoformat():
+    if (not last_catalog or last_catalog < before.isoformat()
+            or (meta or {}).get("schemaVersion", 0) < 3) and not any(
+                job["type"] == "catalog_refresh" for job in pending):
         enqueue(db, "catalog_refresh", "Refresh IPTV-org catalogs", {})
     for dep in collect(db, "deployment"):
         if (dep["status"] in {"active", "error"} and dep["nextScheduledRefreshAt"] <= timestamp()
