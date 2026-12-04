@@ -184,6 +184,7 @@ def state(include_activity: bool = True):
         enriched_cache = {}
         timeline_cache = {}
         provider_names = {}
+        classification_cache = {}
         programme_map = {}
         coverage = []
 
@@ -243,14 +244,17 @@ def state(include_activity: bool = True):
                 name = provider_name(provider) or config.get("providerName")
                 programme_map[item["itemId"]] = timeline_for(cid, key, assessment)
                 if cid not in programme_map:
-                    programme_map[cid] = timeline_for(cid, (cid, "global"), channel_assessments[cid])
+                    programme_map[cid] = timeline_for(cid, "global", channel_assessments[cid])
                 feed = ch.get("feed") or {}
                 country_codes = feed.get("countryCodes") or []
                 country = feed.get("countryCode") or (country_codes[0] if len(country_codes) == 1 else "")
+                classification_key = (cid, key)
+                if classification_key not in classification_cache:
+                    classification_cache[classification_key] = discovery.classification(
+                        assessment.schedule, start, config)
                 coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
                                      status=assessment.status,
-                                     classification=discovery.classification(assessment.schedule, start,
-                                                                             config),
+                                     classification=classification_cache[classification_key],
                                      countryCode=country, providerId=provider,
                                      providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
                                                                 or config.get("exactXmltvId")),
@@ -263,13 +267,14 @@ def state(include_activity: bool = True):
                 channel_assessments[cid] = assessment
                 channels[cid] = enriched_for(ch, cid, "global", assessment)
                 if (ch.get("epgOverride") or {}).get("approved"):
-                    programme_map[cid] = timeline_for(cid, (cid, "global"), assessment)
+                    programme_map[cid] = timeline_for(cid, "global", assessment)
         catalog_total = db.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
         provider_refresh = db.execute("SELECT MAX(successful) FROM epg_bulk_sources WHERE generation IS NOT NULL").fetchone()[0]
+        auth_username, auth_password = security.admin_credentials()
         return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
                     settings={**(get(db, "settings", "user") or {}),
-                              "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
-                              "authUsername": os.getenv("ADMIN_USERNAME", "admin")},
+                              "authEnabled": bool(auth_password),
+                              "authUsername": auth_username},
                     programmesByChannel=programme_map, epgCoverage=coverage, lastBulkEpgRefresh=provider_refresh,
                     catalog=get(db, "settings", "catalog"), catalogTotal=catalog_total,
                     **(activity_snapshot(db) if include_activity else {}))
