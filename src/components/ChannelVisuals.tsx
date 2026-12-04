@@ -1,0 +1,179 @@
+import React from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  HelpCircle,
+  MinusCircle,
+  XCircle,
+} from 'lucide-react';
+import { Channel, EpgMatchStatus, EpgStatus, StreamStatus } from '../types/iptv';
+import { MATCH_STATUS_META } from '../services/smartEpgMatcher';
+
+/**
+ * Deterministic studio-grade broadcast emblem for channels.
+ * Avoids broken external URLs and looks crisp in both light and dark themes.
+ */
+export const ChannelLogo: React.FC<{
+  logoText: string;
+  accent: string;
+  bg?: string;
+  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+  className?: string;
+}> = ({ logoText, accent, bg, size = 'md', className = '' }) => {
+  const dimensions = {
+    xs: 'w-7 h-7 text-[10px] rounded-md',
+    sm: 'w-9 h-9 text-[11px] rounded-lg',
+    md: 'w-11 h-11 text-xs rounded-lg',
+    lg: 'w-14 h-14 text-sm rounded-xl',
+    xl: 'w-20 h-20 text-lg rounded-xl',
+  }[size];
+
+  return (
+    <div
+      className={`relative shrink-0 inline-flex items-center justify-center font-display font-bold tracking-tight select-none border border-black/10 dark:border-white/10 overflow-hidden ${dimensions} ${className}`}
+      style={{
+        backgroundColor: bg || '#1A1F24',
+        color: '#F8FAFC',
+      }}
+      aria-hidden="true"
+    >
+      <svg
+        viewBox="0 0 40 40"
+        className="absolute inset-0 w-full h-full opacity-25 pointer-events-none"
+        preserveAspectRatio="none"
+      >
+        <path d="M0 32 L40 20 L40 40 L0 40 Z" fill={accent} />
+        <rect x="0" y="0" width="40" height="3" fill={accent} />
+      </svg>
+      <span className="relative z-10 px-1 truncate">{logoText}</span>
+    </div>
+  );
+};
+
+/**
+ * Unboxed semantic status indicators (icon + text, never hue-only, zero-pill discipline).
+ */
+export const StreamStatusIndicator: React.FC<{
+  status: StreamStatus;
+  compact?: boolean;
+}> = ({ status, compact = false }) => {
+  if (status === 'verified') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+        <span>{compact ? 'Verified' : 'Stream verified'}</span>
+      </span>
+    );
+  }
+  if (status === 'unavailable') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap">
+        <XCircle className="w-3.5 h-3.5 shrink-0" />
+        <span>{compact ? 'Unavailable' : 'Stream unavailable'}</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
+      <MinusCircle className="w-3.5 h-3.5 shrink-0" />
+      <span>Not tested</span>
+    </span>
+  );
+};
+
+export const EpgStatusIndicator: React.FC<{
+  status: EpgStatus;
+  compact?: boolean;
+}> = ({ status, compact = false }) => {
+  if (status === 'verified') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+        <span>{compact ? 'Verified' : 'EPG verified'}</span>
+      </span>
+    );
+  }
+  if (status === 'partial') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
+        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+        <span>Partial EPG</span>
+      </span>
+    );
+  }
+  if (status === 'missing') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap">
+        <XCircle className="w-3.5 h-3.5 shrink-0" />
+        <span>EPG missing</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
+      <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+      <span>Not tested</span>
+    </span>
+  );
+};
+
+export const MatchStatusIndicator: React.FC<{
+  status: EpgMatchStatus;
+  compact?: boolean;
+}> = ({ status, compact = false }) => {
+  const meta = MATCH_STATUS_META[status];
+  const colorClass =
+    meta.tone === 'emerald'
+      ? 'text-emerald-700 dark:text-emerald-400'
+      : meta.tone === 'sky'
+      ? 'text-sky-700 dark:text-sky-400'
+      : meta.tone === 'amber'
+      ? 'text-amber-700 dark:text-amber-400'
+      : meta.tone === 'rose'
+      ? 'text-rose-700 dark:text-rose-400'
+      : 'text-neutral-500 dark:text-neutral-400';
+
+  const Icon =
+    meta.tone === 'emerald'
+      ? CheckCircle2
+      : meta.tone === 'amber'
+      ? AlertTriangle
+      : meta.tone === 'rose'
+      ? XCircle
+      : HelpCircle;
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 font-medium whitespace-nowrap ${
+        compact ? 'text-[11px]' : 'text-xs gap-1.5'
+      } ${colorClass}`}
+      title={meta.description}
+    >
+      <Icon className={compact ? 'w-3 h-3 shrink-0' : 'w-3.5 h-3.5 shrink-0'} />
+      <span>{meta.label}</span>
+    </span>
+  );
+};
+
+export function formatRelativeTime(iso?: string): string {
+  if (!iso) return 'Never';
+  const diffMs = Date.now() - new Date(iso).getTime();
+  const absMin = Math.round(Math.abs(diffMs) / 60000);
+  if (absMin < 1) return diffMs >= 0 ? 'Just now' : 'In <1 min';
+  if (absMin < 60) return diffMs >= 0 ? `${absMin}m ago` : `In ${absMin}m`;
+  const hrs = Math.round(absMin / 60);
+  if (hrs < 24) return diffMs >= 0 ? `${hrs}h ago` : `In ${hrs}h`;
+  const days = Math.round(hrs / 24);
+  return diffMs >= 0 ? `${days}d ago` : `In ${days}d`;
+}
+
+export function formatClockTime(iso: string): string {
+  const d = new Date(iso);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+export function formatChannelProviderLabel(channel: Channel): string {
+  if (!channel.selectedEpgProviderId) return 'None';
+  const match = channel.epgProviders.find((p) => p.providerId === channel.selectedEpgProviderId);
+  return match ? match.providerName : 'None';
+}

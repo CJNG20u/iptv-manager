@@ -1,0 +1,373 @@
+export type PageId =
+  | 'dashboard'
+  | 'discover'
+  | 'playlists'
+  | 'epg'
+  | 'deployments'
+  | 'logs'
+  | 'settings';
+
+export type ThemeMode = 'dark' | 'light' | 'system';
+
+export type ApiConnectionMode = 'demo' | 'backend';
+
+export type DataProvenance = 'demo' | 'verified_backend';
+
+export type ChannelCategory =
+  | 'Movies'
+  | 'Entertainment'
+  | 'Series'
+  | 'Kids'
+  | 'Family'
+  | 'Documentary'
+  | 'Lifestyle'
+  | 'Cooking'
+  | 'Sports'
+  | 'News'
+  | 'Music'
+  | 'General'
+  | 'Education'
+  | 'Comedy'
+  | 'Classic';
+
+export const ALL_CATEGORIES: ChannelCategory[] = [
+  'Movies',
+  'Entertainment',
+  'Series',
+  'Kids',
+  'Family',
+  'Documentary',
+  'Lifestyle',
+  'Cooking',
+  'Sports',
+  'News',
+  'Music',
+  'General',
+  'Education',
+  'Comedy',
+  'Classic',
+];
+
+export type StreamStatus = 'verified' | 'unavailable' | 'not_tested';
+export type EpgStatus = 'verified' | 'partial' | 'missing' | 'not_tested';
+export type StreamResolution = '4K' | '1080p' | '720p' | '576i' | '480p' | 'Unknown';
+export type ChannelScope = 'national' | 'local';
+
+// Smart EPG Matching Types
+export type EpgMatchStatus =
+  | 'exact_match'
+  | 'recommended_match'
+  | 'possible_match'
+  | 'regional_mismatch'
+  | 'country_mismatch'
+  | 'timezone_mismatch'
+  | 'missing_schedule'
+  | 'unverified_source';
+
+export type EpgMatchingMode = 'automatic' | 'review_required' | 'manual';
+
+export interface EpgMatchSuggestion {
+  suggestionId: string;
+  providerId: string;
+  providerName: string;
+  providerChannelName: string;
+  exactXmltvId: string;
+  providerChannelId: string;
+  countryCode: string;
+  countryName: string;
+  countryFlag: string;
+  language: string;
+  regionalFeed: string;
+  timezone: string;
+  timezoneOffsetHours: number;
+  // Identity matching confidence (0-100), explicitly distinct from schedule availability
+  identityConfidence: number;
+  scheduleAvailable: boolean;
+  scheduleCoverageHours: number;
+  availableScheduleDates: string[];
+  currentProgramme: {
+    title: string;
+    startTime: string;
+    endTime: string;
+  } | null;
+  upcomingProgramme: {
+    title: string;
+    startTime: string;
+    endTime: string;
+  } | null;
+  lastSuccessfulRetrieval: string | null;
+  matchStatus: EpgMatchStatus;
+  matchReason: string;
+  rankScore: number;
+  isCustom?: boolean;
+  customXmltvUrl?: string;
+  provenance: DataProvenance;
+}
+
+export interface ChannelEpgMappingConfig {
+  selectedSuggestionId: string | null;
+  providerId: string | null;
+  providerName: string | null;
+  providerChannelName?: string;
+  exactXmltvId: string;
+  providerChannelId?: string;
+  regionalFeed?: string;
+  timezone?: string;
+  timezoneOffsetHours?: number;
+  customXmltvUrl?: string;
+  fallbackProviderIds: string[];
+  locked: boolean;
+  approved: boolean;
+  removed: boolean;
+  matchStatus: EpgMatchStatus;
+  identityConfidence: number;
+  scheduleAvailable: boolean;
+  lastUpdatedAt: string;
+}
+
+export interface CountryInfo {
+  code: string;
+  name: string;
+  flag: string;
+  region: 'Europe' | 'Americas' | 'Asia-Pacific' | 'Middle East & Africa';
+  defaultTimezone: string;
+}
+
+export interface StreamSource {
+  id: string;
+  label: string;
+  url: string;
+  format: 'HLS' | 'MPEG-TS' | 'DASH' | 'MP4';
+  resolution: StreamResolution;
+  bitrateKbps?: number;
+  codec: string;
+  status: StreamStatus;
+  latencyMs?: number;
+  lastCheckedAt?: string;
+  errorMessage?: string;
+}
+
+export interface EpgProviderMatch {
+  providerId: string;
+  providerName: string;
+  xmltvId: string;
+  timezone: string;
+  timezoneOffsetHours: number;
+  coverageHours: number;
+  matchConfidence: number; // 0-100
+  status: 'verified' | 'partial' | 'incomplete';
+  lastFetchedAt: string;
+  issueNote?: string;
+}
+
+export interface EpgProgramme {
+  id: string;
+  channelId: string;
+  title: string;
+  subtitle?: string;
+  description: string;
+  category: string;
+  startTime: string; // ISO timestamp
+  endTime: string; // ISO timestamp
+  durationMin: number;
+  episodeNum?: string;
+  rating?: string;
+  isLive?: boolean;
+  providerName: string;
+}
+
+export interface ChannelFeed {
+  feedId: string;
+  feedName: string;
+  regionLabel: string;
+  timezone: string;
+  timezoneOffsetHours: number;
+  isPrimary: boolean;
+}
+
+export interface Channel {
+  id: string; // e.g., "BBCNews.uk"
+  name: string;
+  network?: string;
+  logoText: string;
+  logoAccent: string; // Hex color for studio monogram emblem
+  logoBg: string;
+  countryCode: string;
+  countryName: string;
+  countryFlag: string;
+  category: ChannelCategory;
+  language: string;
+  scope: ChannelScope;
+  feed: ChannelFeed;
+  resolution: StreamResolution;
+  streamStatus: StreamStatus;
+  epgStatus: EpgStatus;
+  selectedStreamId: string;
+  streams: StreamSource[];
+  selectedEpgProviderId: string | null;
+  epgProviders: EpgProviderMatch[];
+  xmltvChannelId: string;
+  scheduleDurationHours: number; // 0 if missing
+  lastValidatedAt?: string;
+  epgIssue?: 'none' | 'missing' | 'incomplete_gaps' | 'timezone_mismatch';
+  // Smart EPG Matching state at channel level
+  epgMappingLocked?: boolean;
+  epgMatchStatus?: EpgMatchStatus;
+  epgIdentityConfidence?: number;
+  epgApproved?: boolean;
+  epgFallbackProviderIds?: string[];
+  customSuggestions?: EpgMatchSuggestion[];
+  provenance: DataProvenance;
+}
+
+export interface PlaylistItem {
+  itemId: string;
+  channelId: string;
+  order: number;
+  customName?: string;
+  customGroup?: string;
+  customLogoText?: string;
+  customLogoAccent?: string;
+  preferredStreamId?: string;
+  preferredEpgProviderId?: string;
+  // Independent per-playlist Smart EPG Mapping override
+  epgOverride?: ChannelEpgMappingConfig;
+}
+
+export interface Playlist {
+  id: string;
+  name: string;
+  description: string;
+  slug: string;
+  coverAccent: string;
+  iconName: 'tv' | 'globe' | 'film' | 'trophy' | 'newspaper' | 'sparkles' | 'layers';
+  epgMatchingMode?: EpgMatchingMode;
+  items: PlaylistItem[];
+  createdAt: string;
+  updatedAt: string;
+  provenance: DataProvenance;
+}
+
+export interface DeploymentVersion {
+  versionId: string;
+  versionNumber: number;
+  createdAt: string;
+  channelCount: number;
+  epgCoveragePct: number;
+  workingStreams: number;
+  note: string;
+  itemSnapshot: PlaylistItem[];
+}
+
+export type RefreshIntervalHours = 6 | 12 | 24;
+export type EpgDurationDays = 1 | 3 | 7;
+
+export interface Deployment {
+  id: string;
+  playlistId: string;
+  name: string;
+  slug: string;
+  autoStreamUpdates: boolean;
+  autoEpgUpdates: boolean;
+  refreshIntervalHours: RefreshIntervalHours;
+  epgDurationDays: EpgDurationDays;
+  preserveLastKnownGood: boolean;
+  accessTokenEnabled: boolean;
+  accessToken: string;
+  status: 'active' | 'paused' | 'refreshing' | 'error';
+  channelCount: number;
+  workingStreams: number;
+  epgCoveragePct: number;
+  lastRefreshedAt: string;
+  nextScheduledRefreshAt: string;
+  createdAt: string;
+  updatedAt: string;
+  currentVersion: number;
+  versions: DeploymentVersion[];
+  provenance: DataProvenance;
+}
+
+export type JobType =
+  | 'channel_discovery'
+  | 'stream_validation'
+  | 'epg_retrieval'
+  | 'deployment_refresh'
+  | 'playlist_validation'
+  | 'smart_epg_matching';
+
+export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface BackgroundJob {
+  id: string;
+  type: JobType;
+  title: string;
+  detail: string;
+  status: JobStatus;
+  progress: number; // 0-100
+  processedItems: number;
+  totalItems: number;
+  startedAt: string;
+  completedAt?: string;
+  relatedId?: string;
+  summary?: string;
+}
+
+export type LogSeverity = 'info' | 'success' | 'warning' | 'error';
+export type LogCategory = 'Discovery' | 'Streams' | 'EPG' | 'Deployment' | 'System';
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: string;
+  severity: LogSeverity;
+  category: LogCategory;
+  title: string;
+  message: string;
+  relatedId?: string;
+  details?: Record<string, string | number | boolean>;
+}
+
+export interface EpgProviderConfig {
+  id: string;
+  name: string;
+  type: 'builtin' | 'custom_xmltv';
+  enabled: boolean;
+  priority: number;
+  regions: string;
+  url?: string;
+  status: 'ready' | 'rate_limited' | 'disabled' | 'demo_adapter';
+  channelsSupported: number;
+}
+
+export interface AppSettings {
+  theme: ThemeMode;
+  apiMode: ApiConnectionMode;
+  apiBasePath: string; // relative path e.g. "/api/v1"
+  serverBaseUrl: string; // e.g. "http://192.168.1.50:8080"
+  defaultCountryCode: string;
+  defaultLanguage: string;
+  defaultEpgDurationDays: EpgDurationDays;
+  autoRefreshIntervalHours: RefreshIntervalHours;
+  streamValidationTimeoutSec: number;
+  concurrentValidationLimit: number;
+  epgMatchingMode: EpgMatchingMode;
+  authEnabled: boolean;
+  authUsername: string;
+  epgProviders: EpgProviderConfig[];
+  lastAutoRefreshAt: string;
+  nextScheduledRefreshAt: string;
+}
+
+export interface PlaylistValidationReport {
+  playlistId: string;
+  checkedAt: string;
+  totalChannels: number;
+  workingStreams: number;
+  unavailableStreams: number;
+  untestedStreams: number;
+  verifiedEpgChannels: number;
+  partialEpgChannels: number;
+  missingEpgChannels: number;
+  epgCoveragePct: number;
+  duplicateChannelIds: string[];
+  warnings: string[];
+}

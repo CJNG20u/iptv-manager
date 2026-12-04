@@ -1,0 +1,6 @@
+{
+  "name": "Free IPTV EPG Manager",
+  "description": "Self-hosted web application to discover publicly available IPTV channels, match verified EPG schedules, build custom playlists, and deploy permanent M3U and XMLTV URLs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
