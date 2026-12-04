@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from defusedxml.common import DTDForbidden
+from defusedxml.common import EntitiesForbidden
 
 from backend import bulk_epg, engine, store
 
@@ -32,8 +32,14 @@ class BulkTests(unittest.TestCase):
         plain = list(bulk_epg.records(io.BytesIO(guide())))
         self.assertEqual(len(plain), 2)
         self.assertEqual(list(bulk_epg.records(io.BytesIO(gzip.compress(guide())))), plain)
-        with self.assertRaises(DTDForbidden):
-            list(bulk_epg.records(io.BytesIO(b'<!DOCTYPE tv SYSTEM "file:///etc/passwd"><tv/>')))
+        # A plain XMLTV DOCTYPE is common and harmless; external entities and
+        # entity declarations remain forbidden.
+        doctype = (b'<!DOCTYPE tv SYSTEM "http://example.org/xmltv.dtd"><tv>'
+                   b'<channel id="Example.mx"><display-name>Example</display-name></channel></tv>')
+        self.assertEqual(len(list(bulk_epg.records(io.BytesIO(doctype)))), 1)
+        with self.assertRaises(EntitiesForbidden):
+            list(bulk_epg.records(io.BytesIO(
+                b'<!DOCTYPE tv [<!ENTITY item SYSTEM "file:///etc/passwd">]><tv>&item;</tv>')))
         with self.assertRaisesRegex(ValueError, "decompressed size"):
             list(bulk_epg.records(io.BytesIO(gzip.compress(guide())), limit=25))
 

@@ -72,6 +72,14 @@ The API exposes two related fields:
 Programme information is never invented. A provider that declares a channel
 but supplies no programme leaves the channel schedule empty.
 
+## XML parsing safety and compatibility
+
+Real XMLTV files commonly begin with a `<!DOCTYPE tv SYSTEM "xmltv.dtd">`
+declaration. The parser accepts a plain DOCTYPE but forbids entity
+declarations and external entity resolution, enforces a decompressed size
+limit, an element-depth limit and a per-record size limit. A file that tries to
+read a local file or expand an entity is rejected.
+
 ## Tested regions
 
 Automated fixtures cover:
