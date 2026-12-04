@@ -1264,10 +1264,49 @@ def artifact(slug: str, filename: str, request: Request, token: str = ""):
     missing()
 
 
+PWA_ICONS = {"icon-192.png", "icon-512.png", "maskable-192.png", "maskable-512.png",
+             "apple-touch-icon.png"}
+
+
+def register_frontend_routes(target, directory):
+    """Serve the built SPA and the public PWA files from one build directory."""
+    target.mount("/assets", StaticFiles(directory=directory / "assets"), name="assets")
+
+    def public_file(relative, media_type, headers=None):
+        path = directory / relative
+        if not path.is_file():
+            raise HTTPException(404, "Resource not found")
+        return FileResponse(path, media_type=media_type, headers=headers or {})
+
+    @target.get("/manifest.webmanifest", include_in_schema=False)
+    def pwa_manifest():
+        return public_file("manifest.webmanifest", "application/manifest+json",
+                           {"Cache-Control": "public, max-age=3600"})
+
+    @target.get("/sw.js", include_in_schema=False)
+    def pwa_service_worker():
+        return public_file("sw.js", "application/javascript", {
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Service-Worker-Allowed": "/",
+        })
+
+    @target.get("/offline.html", include_in_schema=False)
+    def pwa_offline():
+        return public_file("offline.html", "text/html",
+                           {"Cache-Control": "no-cache"})
+
+    @target.get("/pwa/{filename}", include_in_schema=False)
+    def pwa_icon(filename: str):
+        if filename not in PWA_ICONS:
+            raise HTTPException(404, "Resource not found")
+        return public_file(f"pwa/{filename}", "image/png",
+                           {"Cache-Control": "public, max-age=86400"})
+
+    @target.get("/")
+    def frontend():
+        return FileResponse(directory / "index.html")
+
+
 dist = Path(os.getenv("FRONTEND_DIR", "/app/dist"))
 if dist.is_dir():
-    app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
-
-    @app.get("/")
-    def frontend():
-        return FileResponse(dist / "index.html")
+    register_frontend_routes(app, dist)
