@@ -88,16 +88,32 @@ def with_epg(db, ch, start):
     return discovery.with_epg(db, ch, start)
 
 
+def verify_epg_selection(db, ch, config, previous, start):
+    keys = ("selectedSuggestionId", "providerId", "providerChannelId", "exactXmltvId", "customXmltvUrl",
+            "approved", "removed")
+    changed = any(config.get(key) != previous.get(key) for key in keys)
+    guide, _, _, _ = schedules.requested_mapping(db, ch, config, start, schedules.window(start, 3))
+    config["scheduleAvailable"] = bool(guide)
+    config["verificationPending"] = bool(
+        config.get("approved") and not config.get("removed") and not guide
+        and (changed or previous.get("verificationPending"))
+    )
+    return changed
+
+
+def channel_guide(db, ch, start):
+    assessment = discovery.assess_epg(db, ch, start)
+    provider = schedules.provider_name(db, assessment.provider)
+    return {"channel": discovery.with_epg(db, ch, start, assessment), "programmes": [
+        schedules.programme(ch["id"], assessment.schedule[slot], provider) for slot in sorted(assessment.schedule)]}
+
+
 @app.get(API + "/channels/{cid}")
 def feed_detail(cid: str):
     start = engine.now()
     with database() as db:
         db.execute("BEGIN")
-        ch = channel_or_404(db, cid)
-        assessment = discovery.assess_epg(db, ch, start)
-        provider = schedules.provider_name(db, assessment.provider)
-        return {"channel": discovery.with_epg(db, ch, start, assessment), "programmes": [
-            schedules.programme(cid, assessment.schedule[slot], provider) for slot in sorted(assessment.schedule)]}
+        return channel_guide(db, channel_or_404(db, cid), start)
 
 
 @app.get("/healthz")
@@ -164,7 +180,12 @@ def state(include_activity: bool = True):
                 timeline = [schedules.programme(cid, assessment.schedule[slot], name)
                             for slot in sorted(assessment.schedule)]
                 programme_map[item["itemId"]] = timeline
-                programme_map.setdefault(cid, timeline)
+                if cid not in programme_map:
+                    global_guide = channel_assessments[cid]
+                    global_provider = schedules.provider_name(db, global_guide.provider)
+                    programme_map[cid] = timeline if assessment is global_guide else [
+                        schedules.programme(cid, global_guide.schedule[slot], global_provider)
+                        for slot in sorted(global_guide.schedule)]
                 feed = ch.get("feed") or {}
                 country_codes = feed.get("countryCodes") or []
                 country = feed.get("countryCode") or (country_codes[0] if len(country_codes) == 1 else "")
@@ -173,13 +194,28 @@ def state(include_activity: bool = True):
                                      providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
                                                                 or config.get("exactXmltvId")),
                                      lastRefresh=assessment.fetched, locked=bool(config.get("locked"))))
+        workspace_ids = {row[0] for row in db.execute("""SELECT id FROM documents WHERE kind='channel'
+            AND (json_extract(body,'$.streamStatus')='verified' OR json_type(body,'$.epgOverride')='object')""")}
+        workspace_ids.update(row[0] for row in db.execute("""SELECT result.key FROM documents run,
+            json_each(run.body,'$.results') result WHERE run.kind='discovery'
+            AND (json_extract(result.value,'$.streamVerified')=1 OR json_extract(result.value,'$.epgVerified')=1)"""))
+        for cid in sorted(workspace_ids - channels.keys()):
+            ch = channel(db, cid)
+            if ch:
+                assessment = discovery.assess_epg(db, ch, start)
+                channels[cid] = discovery.with_epg(db, ch, start, assessment)
+                if (ch.get("epgOverride") or {}).get("approved"):
+                    provider = schedules.provider_name(db, assessment.provider)
+                    programme_map[cid] = [schedules.programme(cid, assessment.schedule[slot], provider)
+                                          for slot in sorted(assessment.schedule)]
+        catalog_total = db.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
         provider_refresh = db.execute("SELECT MAX(successful) FROM epg_bulk_sources WHERE generation IS NOT NULL").fetchone()[0]
         return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
                     settings={**(get(db, "settings", "user") or {}),
                               "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
                               "authUsername": os.getenv("ADMIN_USERNAME", "admin")},
                     programmesByChannel=programme_map, epgCoverage=coverage, lastBulkEpgRefresh=provider_refresh,
-                    catalog=get(db, "settings", "catalog"),
+                    catalog=get(db, "settings", "catalog"), catalogTotal=catalog_total,
                     **(activity_snapshot(db) if include_activity else {}))
 
 
@@ -501,6 +537,31 @@ def save_channel(cid: str, value: dict):
         if isinstance(value.get("epgOverride"), dict):
             schedules.remember_verified_alias(db, ch, value["epgOverride"], engine.now())
     return ch
+
+
+@app.patch(API + "/channels/{cid}/epg")
+def update_feed_epg(cid: str, patch: dict):
+    start = engine.now()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        ch = channel_or_404(db, cid)
+        previous = ch.get("epgOverride") or {}
+        config = {**previous, **patch, "lastUpdatedAt": start.isoformat()}
+        # A source change is a new verification, while locking rechecks the saved mapping.
+        changed = verify_epg_selection(db, ch, config, previous, start)
+        ch["epgOverride"] = config
+        put(db, "channel", ch)
+        if config["scheduleAvailable"]:
+            schedules.remember_verified_alias(db, ch, config, start)
+        result = channel_guide(db, ch, start)
+        if config["scheduleAvailable"] and (changed or not previous.get("scheduleAvailable")):
+            affected = {playlist["id"] for playlist in collect(db, "playlist") if any(
+                item["channelId"] == cid and item.get("enabled") is not False and not item.get("epgOverride")
+                for item in playlist["items"])}
+            for deployment in collect(db, "deployment"):
+                if deployment["playlistId"] in affected and deployment["status"] != "paused":
+                    enqueue(db, "deployment_refresh", "Publish verified EPG mapping", {"id": deployment["id"]}, deployment["id"])
+    return result
 
 
 @app.post(API + "/channels/{cid}/streams/{sid}/probe")

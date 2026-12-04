@@ -116,7 +116,7 @@ export interface ChannelEpgMappingConfig {
   regionalFeed?: string;
   timezone?: string;
   timezoneOffsetHours?: number;
-  customXmltvUrl?: string;
+  customXmltvUrl?: string | null;
   fallbackProviderIds: string[];
   locked: boolean;
   approved: boolean;
@@ -215,6 +215,7 @@ export interface Channel {
   resolution: StreamResolution;
   streamStatus: StreamStatus;
   epgStatus: EpgStatus;
+  epgVerificationReason?: string | null;
   selectedStreamId: string;
   streams: StreamSource[];
   selectedEpgProviderId: string | null;

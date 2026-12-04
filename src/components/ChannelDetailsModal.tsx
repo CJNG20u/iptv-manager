@@ -454,7 +454,7 @@ export const ChannelDetailsModal: React.FC = () => {
                     <p className="text-sm font-medium text-neutral-700 dark:text-neutral-300">
                       {channel.epgStatus === 'verified' || channel.scheduleDurationHours > 0
                         ? 'Verified guide available, but no current or upcoming programme in the cached window'
-                        : 'No verified EPG schedule available'}
+                        : channel.epgVerificationReason || 'No verified EPG schedule available'}
                     </p>
                     <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                       Unverified schedules are never fabricated. Search EPG adapters to locate a verified XMLTV match.

@@ -19,7 +19,9 @@ import {
   formatClockTime,
 } from '../components/ChannelVisuals';
 import { useApp } from '../context/AppContext';
-import { apiClient } from '../services/apiClient';
+import { apiClient, request } from '../services/apiClient';
+import { usePreference } from '../services/preferences';
+import { useLiveRefresh } from '../services/useLiveRefresh';
 import { Channel, EpgProgramme } from '../types/iptv';
 
 const HOUR_WIDTH_PX = 180; // 3px per minute
@@ -27,7 +29,7 @@ const DAY_HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 export const EpgManager: React.FC = () => {
   const {
-    countries: COUNTRIES, channels,
+    countries: COUNTRIES, workspaceChannels, stateReady, epgRevision, epgCoverage, rememberChannels, epgSearchSnapshot, saveEpgSearchSnapshot,
     programmesByChannel,
     playlists,
     jobs,
@@ -43,10 +45,10 @@ export const EpgManager: React.FC = () => {
   } = useApp();
 
   const [dayOffset, setDayOffset] = useState<0 | 1 | 2>(0);
-  const [countryFilter, setCountryFilter] = useState<string>('ALL');
-  const [playlistFilter, setPlaylistFilter] = useState<string>('ALL');
-  const [issueFilter, setIssueFilter] = useState<'all' | 'verified' | 'issues' | 'missing'>('all');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [countryFilter, setCountryFilter] = usePreference('epg:country', 'ALL', true);
+  const [playlistFilter, setPlaylistFilter] = usePreference('epg:playlist', 'ALL', true);
+  const [issueFilter, setIssueFilter] = usePreference<'all' | 'verified' | 'issues' | 'missing'>('epg:issue', 'all', true);
+  const [searchQuery, setSearchQuery] = usePreference('epg:search', '', true);
 
   // Selected programme detail & mapping drawer
   const [selectedProgramme, setSelectedProgramme] = useState<{
@@ -111,6 +113,39 @@ export const EpgManager: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const query = searchQuery.trim();
+  const searchResult = epgSearchSnapshot;
+  const [searchError, setSearchError] = useState('');
+  const lookupKey = query && playlistFilter === 'ALL'
+    ? new URLSearchParams({ q: query, countries: countryFilter === 'ALL' ? '' : countryFilter,
+      include_international: 'true', epg_revision: String(epgRevision) }).toString() : null;
+  useLiveRefresh(lookupKey, '', 0,
+    async (key, signal) => (await request<{ channels: Channel[] }>(`/catalog?${key}`, 'GET', undefined, signal)).channels,
+    results => {
+      saveEpgSearchSnapshot({ query, country: countryFilter, channels: results });
+      rememberChannels(results);
+      setSearchError('');
+    },
+    error => setSearchError(error instanceof Error ? error.message : String(error)),
+  );
+  const matchingSearch = searchResult?.query === query && searchResult.country === countryFilter ? searchResult : null;
+  const searchPending = Boolean(lookupKey && !matchingSearch && !searchError);
+  const statsReady = stateReady && !searchPending;
+  const channels = useMemo(() => Array.from(new Map([
+    ...(lookupKey ? matchingSearch?.channels ?? [] : []), ...workspaceChannels,
+  ].map(channel => [channel.id, channel])).values()), [lookupKey, matchingSearch, workspaceChannels]);
+  const activePlaylist = playlists.find(playlist => playlist.id === playlistFilter);
+  const playlistStatus = useMemo(() => new Map(epgCoverage.filter(row => row.playlistId === playlistFilter)
+    .map(row => [row.itemId, row.status])), [epgCoverage, playlistFilter]);
+  const statusFor = (ch: Channel) => {
+    const item = activePlaylist?.items.find(item => item.channelId === ch.id);
+    return (item && playlistStatus.get(item.itemId)) || ch.epgStatus;
+  };
+  const openMatcher = (ch: Channel) => {
+    const item = activePlaylist?.items.find(item => item.channelId === ch.id);
+    openSmartEpgMatcher({ channelId: ch.id, playlistId: activePlaylist?.id, itemId: item?.itemId });
+  };
+
   const filteredChannels = useMemo(() => {
     const pl = playlistFilter !== 'ALL' ? playlists.find((p) => p.id === playlistFilter) : null;
     const plIds = pl ? new Set(pl.items.map((i) => i.channelId)) : null;
@@ -119,10 +154,9 @@ export const EpgManager: React.FC = () => {
     return channels.filter((c) => {
       if (plIds && !plIds.has(c.id)) return false;
       if (countryFilter !== 'ALL' && c.countryCode !== countryFilter) return false;
-      if (issueFilter === 'verified' && c.epgStatus !== 'verified') return false;
-      if (issueFilter === 'missing' && c.epgStatus !== 'missing' && c.epgStatus !== 'not_tested') {
-        return false;
-      }
+      const status = statusFor(c);
+      if (issueFilter === 'verified' && status !== 'verified') return false;
+      if (issueFilter === 'missing' && status === 'verified') return false;
       if (
         issueFilter === 'issues' &&
         c.epgStatus !== 'partial' &&
@@ -134,29 +168,29 @@ export const EpgManager: React.FC = () => {
       }
       if (q) {
         const hay = `${c.name} ${c.id} ${c.xmltvChannelId} ${c.countryName} ${c.category}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.replace(/\s/g, '').includes(q.replace(/\s/g, ''))) return false;
       }
       return true;
     });
-  }, [channels, playlists, playlistFilter, countryFilter, issueFilter, searchQuery]);
+  }, [channels, playlists, playlistFilter, countryFilter, issueFilter, searchQuery, playlistStatus]);
 
   const missingEpgIds = filteredChannels
-    .filter((c) => c.epgStatus !== 'verified')
+    .filter((c) => statusFor(c) !== 'verified')
     .map((c) => c.id);
 
   const epgStats = useMemo(() => {
     const total = filteredChannels.length;
-    const verified = filteredChannels.filter((c) => c.epgStatus === 'verified').length;
-    const partial = filteredChannels.filter((c) => c.epgStatus === 'partial').length;
+    const verified = filteredChannels.filter((c) => statusFor(c) === 'verified').length;
+    const partial = filteredChannels.filter((c) => statusFor(c) === 'partial').length;
     const missing = filteredChannels.filter(
-      (c) => c.epgStatus === 'missing' || c.epgStatus === 'not_tested'
+      (c) => statusFor(c) !== 'verified'
     ).length;
     const issues = filteredChannels.filter(
       (c) => c.epgIssue === 'incomplete_gaps' || c.epgIssue === 'timezone_mismatch'
     ).length;
     const coveragePct = total ? Math.round((verified / total) * 100) : 0;
     return { total, verified, partial, missing, issues, coveragePct };
-  }, [filteredChannels]);
+  }, [filteredChannels, playlistStatus]);
 
   const mappingChannel = mappingChannelId
     ? channels.find((c) => c.id === mappingChannelId) ?? null
@@ -257,31 +291,31 @@ export const EpgManager: React.FC = () => {
         <div className="bg-white dark:bg-[#171A1D] p-4">
           <p className="text-xs text-neutral-500 dark:text-neutral-400">View EPG Coverage</p>
           <p className="mt-1 text-xl font-display font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-            {epgStats.coveragePct}%
+            {statsReady ? epgStats.coveragePct : '—'}%
           </p>
         </div>
         <div className="bg-white dark:bg-[#171A1D] p-4">
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">Verified 72h Guides</p>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">Verified Guides</p>
           <p className="mt-1 text-xl font-display font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
-            {epgStats.verified}
+            {statsReady ? epgStats.verified : '—'}
           </p>
         </div>
         <div className="bg-white dark:bg-[#171A1D] p-4">
           <p className="text-xs text-neutral-500 dark:text-neutral-400">Partial / Gaps</p>
           <p className="mt-1 text-xl font-display font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400">
-            {epgStats.partial}
+            {statsReady ? epgStats.partial : '—'}
           </p>
         </div>
         <div className="bg-white dark:bg-[#171A1D] p-4">
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">Missing / Unmapped</p>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">Needs verified EPG</p>
           <p className="mt-1 text-xl font-display font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400">
-            {epgStats.missing}
+            {statsReady ? epgStats.missing : '—'}
           </p>
         </div>
         <div className="bg-white dark:bg-[#171A1D] p-4 col-span-2 lg:col-span-1">
           <p className="text-xs text-neutral-500 dark:text-neutral-400">Schedule Alerts</p>
           <p className="mt-1 text-xl font-display font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
-            {epgStats.issues}
+            {statsReady ? epgStats.issues : '—'}
           </p>
         </div>
       </div>
@@ -312,7 +346,7 @@ export const EpgManager: React.FC = () => {
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => { setSearchError(''); setSearchQuery(e.target.value); }}
               placeholder="Search channel or XMLTV ID…"
               className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
             />
@@ -335,7 +369,7 @@ export const EpgManager: React.FC = () => {
           <select
             aria-label="Filter by country"
             value={countryFilter}
-            onChange={(e) => setCountryFilter(e.target.value)}
+            onChange={(e) => { setSearchError(''); setCountryFilter(e.target.value); }}
             className="px-2.5 py-1.5 text-xs rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
           >
             <option value="ALL">All Countries</option>
@@ -362,7 +396,10 @@ export const EpgManager: React.FC = () => {
 
       {/* Traditional TV Guide Timeline Grid */}
       <div className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] overflow-hidden">
-        {filteredChannels.length === 0 ? (
+        {searchError && lookupKey && <p role="status" className="px-4 py-2 text-xs text-amber-600">{searchError}</p>}
+        {(!stateReady || searchPending) && filteredChannels.length === 0 ? (
+          <div className="p-8 text-center text-sm text-neutral-500" role="status">Loading channels…</div>
+        ) : filteredChannels.length === 0 ? (
           <div className="p-12 text-center text-sm text-neutral-500">
             No channels match the current EPG filters.
           </div>
@@ -414,7 +451,7 @@ export const EpgManager: React.FC = () => {
 
                     <div className="flex items-center gap-1 shrink-0">
                       <button
-                        onClick={() => openSmartEpgMatcher({ channelId: ch.id })}
+                        onClick={() => openMatcher(ch)}
                         className="px-2 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:border-emerald-500/60 hover:text-emerald-600 dark:hover:text-emerald-400 inline-flex items-center gap-1"
                         title="Open Smart EPG Matching & schedule comparison"
                         aria-label={`Smart EPG match for ${ch.name}`}
@@ -476,7 +513,7 @@ export const EpgManager: React.FC = () => {
                       return e > currentDay.startMs && s < currentDay.endMs;
                     });
 
-                    const isMissing = ch.epgStatus === 'missing' || ch.epgStatus === 'not_tested';
+                    const isMissing = statusFor(ch) !== 'verified';
 
                     return (
                       <div
@@ -501,11 +538,11 @@ export const EpgManager: React.FC = () => {
                               <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                               <span>
                                 {isMissing
-                                  ? 'No verified EPG listings available — unverified schedules are never fabricated.'
+                                  ? ch.epgVerificationReason || 'No verified EPG listings available.'
                                   : 'No verified listings in this 24-hour window.'}
                               </span>
                               <button
-                                onClick={() => openSmartEpgMatcher({ channelId: ch.id })}
+                                onClick={() => openMatcher(ch)}
                                 className="font-medium text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap"
                               >
                                 Smart EPG Match

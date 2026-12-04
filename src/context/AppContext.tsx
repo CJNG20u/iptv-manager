@@ -44,6 +44,20 @@ export interface ToastMessage {
   tone: 'success' | 'info' | 'warning' | 'error';
 }
 
+export interface CatalogBrowseSnapshot {
+  channels: Channel[];
+  total: number;
+  more: boolean;
+  key: string;
+  page: number;
+}
+
+interface EpgSearchSnapshot {
+  query: string;
+  country: string;
+  channels: Channel[];
+}
+
 interface AppContextValue {
   activePage: PageId;
   setActivePage: (page: PageId) => void;
@@ -63,6 +77,13 @@ interface AppContextValue {
 
   // Data collections
   channels: Channel[];
+  workspaceChannels: Channel[];
+  catalogTotal: number | null;
+  epgRevision: number;
+  catalogBrowseSnapshot: CatalogBrowseSnapshot | null;
+  saveCatalogBrowseSnapshot: (snapshot: CatalogBrowseSnapshot) => void;
+  epgSearchSnapshot: EpgSearchSnapshot | null;
+  saveEpgSearchSnapshot: (snapshot: EpgSearchSnapshot) => void;
   countries: CountryInfo[];
   catalogCategories: string[];
   catalogLanguages: string[];
@@ -117,13 +138,13 @@ interface AppContextValue {
     suggestion: EpgMatchSuggestion;
     lock?: boolean;
     fallbackProviderIds?: string[];
-  }) => void;
+  }) => Promise<boolean>;
   updateSmartEpgConfig: (params: {
     channelId: string;
     playlistId?: string;
     itemId?: string;
     patch: Partial<ChannelEpgMappingConfig>;
-  }) => void;
+  }) => Promise<boolean>;
   removeSmartEpgMapping: (params: {
     channelId: string;
     playlistId?: string;
@@ -237,11 +258,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     programmesByChannel: Record<string, EpgProgramme[]>;
     epgCoverage: PlaylistEpgCoverage[];
     lastBulkEpgRefresh: string | null;
+    catalogTotal?: number;
     catalog?: { countries: CountryInfo[]; categories: {name: string}[]; languages: {name: string}[] };
   };
   const [server, setServer] = useState<ServerState>({
     channels: [], playlists: [], deployments: [], settings: {}, programmesByChannel: {}, epgCoverage: [], lastBulkEpgRefresh: null,
   });
+  const [catalogBrowseSnapshot, saveCatalogBrowseSnapshot] = useState<CatalogBrowseSnapshot | null>(null);
+  const [epgSearchSnapshot, saveEpgSearchSnapshot] = useState<EpgSearchSnapshot | null>(null);
+  const [epgRevision, setEpgRevision] = useState(0);
   const [stateReady, setStateReady] = useState(false);
   const [discovered, setDiscovered] = useState<Record<string, Channel>>({});
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -302,6 +327,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             epgCoverage: retainEqual(previous.epgCoverage, value.epgCoverage ?? []),
             lastBulkEpgRefresh: value.lastBulkEpgRefresh ?? null,
             catalog: retainEqual(previous.catalog, value.catalog),
+            catalogTotal: value.catalogTotal,
           };
           return (Object.keys(next) as (keyof ServerState)[]).some(key => next[key] !== previous[key]) ? next : previous;
         });
@@ -391,7 +417,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!controller.signal.aborted) report(error);
     });
     return () => controller.abort();
-  }, [detailChannelId, lastEpgJob, report]);
+  }, [detailChannelId, lastEpgJob, epgRevision, report]);
 
   const rememberChannels = useCallback((list: Channel[]) => {
     setDiscovered(previous => ({ ...previous, ...Object.fromEntries(list.map(ch => [ch.id, ch])) }));
@@ -505,26 +531,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return '';
   };
   const findChannelEpg = async (id: string) => { startJob('epg_retrieval', 'Retrieve feed schedules', { ids: [id] }); };
-  const updateSmartEpgConfig: AppContextValue['updateSmartEpgConfig'] = ({ channelId, playlistId, itemId, patch }) => {
+  const updateSmartEpgConfig: AppContextValue['updateSmartEpgConfig'] = async ({ channelId, playlistId, itemId, patch }) => {
     const ch = channelMap[channelId];
-    if (!ch) return;
+    if (!ch) return false;
     if (playlistId && itemId) {
-      updatePlaylist(playlistId, pl => ({ ...pl, items: pl.items.map(item => item.itemId === itemId
+      const saved = await updatePlaylist(playlistId, pl => ({ ...pl, items: pl.items.map(item => item.itemId === itemId
         ? { ...item, epgOverride: { ...resolvePlaylistItemEpgConfig(ch, item), ...patch, lastUpdatedAt: time() } }
         : item) }));
-    } else setChannel(channelId, { epgOverride: { ...resolvePlaylistItemEpgConfig(ch), ...patch } });
+      if (saved) setEpgRevision(previous => previous + 1);
+      return saved;
+    }
+    return mutate(async () => {
+      const { channel, programmes } = await request<{ channel: Channel; programmes: EpgProgramme[] }>(
+        `/channels/${encodeURIComponent(channelId)}/epg`, 'PATCH', patch);
+      rememberChannels([channel]);
+      commit(previous => ({
+        ...previous,
+        channels: upsert(previous.channels, channel),
+        programmesByChannel: { ...previous.programmesByChannel, [channelId]: programmes },
+      }));
+      setEpgRevision(previous => previous + 1);
+      if (patch.selectedSuggestionId) {
+        pushToast(channel.epgStatus === 'verified' ? 'EPG source verified' : 'EPG mapping saved',
+          channel.epgStatus === 'verified' ? 'success' : 'info', channel.epgVerificationReason ?? undefined);
+      }
+    });
   };
-  const applySmartEpgMapping: AppContextValue['applySmartEpgMapping'] = ({ suggestion: s, lock, fallbackProviderIds, ...target }) => {
+  const applySmartEpgMapping: AppContextValue['applySmartEpgMapping'] = ({ suggestion: s, lock, fallbackProviderIds, ...target }) =>
     updateSmartEpgConfig({ ...target, patch: {
       selectedSuggestionId: s.suggestionId, providerId: s.providerId, providerName: s.providerName,
       providerChannelName: s.providerChannelName, providerChannelId: s.providerChannelId, exactXmltvId: s.exactXmltvId,
-      customXmltvUrl: s.customXmltvUrl, regionalFeed: s.regionalFeed, timezone: s.timezone,
+      customXmltvUrl: s.customXmltvUrl ?? null, regionalFeed: s.regionalFeed, timezone: s.timezone,
       timezoneOffsetHours: s.timezoneOffsetHours, matchStatus: s.matchStatus, identityConfidence: s.identityConfidence,
-      scheduleAvailable: s.scheduleAvailable, approved: true, removed: false,
+      approved: true, removed: false,
       ...(lock === undefined ? {} : { locked: lock }),
       ...(fallbackProviderIds ? { fallbackProviderIds } : {}),
     } });
-  };
   function saveDeployment(deployment: Deployment) {
     commit(previous => ({ ...previous, deployments: upsert(previous.deployments, deployment) }));
   }
@@ -538,7 +580,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       request(`/discovery/${encodeURIComponent(runId)}/results`, 'POST', {
         filter, page, pageSize, all: selectAll,
       }, signal), []);
-  const programmesByChannel = useMemo(() => ({ ...server.programmesByChannel, ...detailProgrammes }),
+  const programmesByChannel = useMemo(() => ({ ...detailProgrammes, ...server.programmesByChannel }),
     [server.programmesByChannel, detailProgrammes]);
   const value: AppContextValue = {
     activePage, setActivePage, selectedPlaylistId, setSelectedPlaylistId, deployWizardPlaylistId,
@@ -546,7 +588,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logFilterRelatedId, openLogsForRelated: id => { setLogFilterRelatedId(id); setActivePage('logs'); },
     detailChannelId, openChannelDetails: setDetailChannelId, smartMatchTarget,
     openSmartEpgMatcher: setSmartMatchTarget,
-    channels, channelMap, programmesByChannel, playlists: server.playlists, stateReady,
+    channels, workspaceChannels: server.channels, catalogTotal: server.catalogTotal ?? null, epgRevision,
+    channelMap, programmesByChannel, playlists: server.playlists, stateReady,
+    catalogBrowseSnapshot, saveCatalogBrowseSnapshot, epgSearchSnapshot, saveEpgSearchSnapshot,
     epgCoverage: server.epgCoverage, lastBulkEpgRefresh: server.lastBulkEpgRefresh,
     countries: server.catalog?.countries ?? [],
     catalogCategories: (server.catalog?.categories ?? []).map(c => c.name),
@@ -556,11 +600,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logs: activity.logs.filter(log => !dismissedLogs.current.has(log.id)),
     settings, toasts, pushToast, dismissToast, addLog, clearLogs, testChannelStream, findChannelEpg,
     selectChannelStream: (cid, sid) => setChannel(cid, { selectedStreamId: sid }),
-    selectChannelEpgProvider: (cid, sid) => mutate(async () => {
-      const { suggestions } = await apiClient.fetchSmartEpgSuggestions(channelMap[cid], 'manual');
-      const suggestion = suggestions.find(s => s.suggestionId === sid || s.providerId === sid);
-      if (suggestion) applySmartEpgMapping({ channelId: cid, suggestion });
-    }),
+    selectChannelEpgProvider: async (cid, sid) => {
+      try {
+        const { suggestions } = await apiClient.fetchSmartEpgSuggestions(channelMap[cid], 'manual');
+        const suggestion = suggestions.find(s => s.suggestionId === sid || s.providerId === sid);
+        if (suggestion) await applySmartEpgMapping({ channelId: cid, suggestion });
+      } catch (error) { report(error); }
+    },
     updateChannelMapping: (cid, updates) => updateSmartEpgConfig({ channelId: cid, patch: {
       exactXmltvId: updates.xmltvChannelId, timezone: updates.timezone, timezoneOffsetHours: updates.timezoneOffsetHours,
     } }),
@@ -573,7 +619,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     applySmartEpgMapping, updateSmartEpgConfig,
     removeSmartEpgMapping: target => updateSmartEpgConfig({ ...target, patch: { removed: true, approved: false } }),
     resetToAutoSmartEpgMapping: target => updateSmartEpgConfig({ ...target, patch: {
-      removed: false, locked: false, approved: false, selectedSuggestionId: null, customXmltvUrl: undefined,
+      removed: false, locked: false, approved: false, selectedSuggestionId: null, customXmltvUrl: null,
       fallbackProviderIds: [],
     } }),
     runPlaylistSmartEpgBulkAction: (id, action) => {

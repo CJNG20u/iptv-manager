@@ -233,6 +233,30 @@ def provider_name(db, site):
     return site
 
 
+def requested_mapping(db, ch, config, start, end):
+    """Check the selected source itself, without accepting an automatic fallback."""
+    if not config.get("approved") or config.get("removed"):
+        return {}, None, None, None
+    feed = ch.get("sourceFeedId") or ch["id"]
+    site = config.get("providerId") or ""
+    key = config.get("providerChannelId")
+    primary = config.get("selectedSuggestionId")
+    url = config.get("customXmltvUrl")
+    if url and config.get("exactXmltvId"):
+        site, key = "custom", config["exactXmltvId"]
+    elif site.startswith("bulk:"):
+        if not key or primary != identity(site, key, feed):
+            return {}, None, None, None
+    else:
+        match = next(((provider, row.get("site_id")) for provider, row in mappings(feed)
+                      if identity(provider, row.get("site_id"), feed) == primary), None)
+        if not match:
+            return {}, None, None, None
+        site, key = match
+    guide, fetched = cached(db, site, feed, key, start, end, url or "")
+    return guide, site, fetched, key
+
+
 def selected(db, ch, item, mode, start, end):
     guide, site, fetched, _ = selected_mapping(db, ch, item, mode, start, end)
     return guide, site, fetched
@@ -243,23 +267,17 @@ def selected_mapping(db, ch, item, mode, start, end):
     config = item.get("epgOverride") or ch.get("epgOverride") or {}
     if config.get("removed"):
         return {}, None, None, None
-    if config.get("customXmltvUrl") and config.get("approved") and config.get("exactXmltvId"):
-        key = config["exactXmltvId"]
-        guide, fetched = cached(db, "custom", feed, key, start, end, config["customXmltvUrl"])
-        if guide or config.get("locked") or mode != "automatic":
-            return guide, "custom", fetched, key
-    choices = mappings(feed)
     primary = config.get("selectedSuggestionId")
     fallbacks = config.get("fallbackProviderIds", [])
-    selected_site = config.get("providerId") or ""
-    allowed = ([primary] if config.get("approved") else []) + fallbacks
-    key = config.get("providerChannelId")
-    if selected_site.startswith("bulk:") and primary and primary in allowed and key:
-        if primary == identity(selected_site, key, feed):
-            guide, fetched = cached(db, selected_site, feed, key, start, end)
-            if guide or config.get("locked") and not fallbacks:
-                return guide, selected_site, fetched, key
+    requested = requested_mapping(db, ch, config, start, end) if primary or config.get("customXmltvUrl") else ({}, None, None, None)
+    guide, site, _, _ = requested
+    if (guide or config.get("verificationPending") or
+            site == "custom" and (config.get("locked") or mode != "automatic") or
+            site and site.startswith("bulk:") and config.get("locked") and not fallbacks):
+        return requested
 
+    choices = mappings(feed)
+    allowed = fallbacks
     explicit = [(site, row) for candidate in allowed for site, row in choices
                 if identity(site, row.get("site_id"), feed) == candidate]
     for site, row in explicit:

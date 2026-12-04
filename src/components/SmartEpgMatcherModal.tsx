@@ -61,6 +61,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<'suggestions' | 'compare' | 'manual'>('suggestions');
   const [suggestions, setSuggestions] = useState<EpgMatchSuggestion[]>([]);
+  const [mappingBusy, setMappingBusy] = useState(false);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
 
   // Schedule preview & side-by-side comparison
@@ -172,18 +173,23 @@ export const SmartEpgMatcherModal: React.FC = () => {
     status === 'country_mismatch' ||
     status === 'timezone_mismatch';
 
-  const handleSelectSuggestion = (sug: EpgMatchSuggestion, bypassWarning = false) => {
+  const handleSelectSuggestion = async (sug: EpgMatchSuggestion, bypassWarning = false) => {
+    if (mappingBusy) return;
     if (!bypassWarning && isMismatchStatus(sug.matchStatus)) {
       setMismatchConfirm(sug);
       return;
     }
-    applySmartEpgMapping({
-      channelId: channel.id,
-      playlistId: targetPlaylist?.id,
-      itemId: targetItem?.itemId,
-      suggestion: sug,
-    });
-    setMismatchConfirm(null);
+    setMappingBusy(true);
+    try {
+      if (await applySmartEpgMapping({
+        channelId: channel.id,
+        playlistId: targetPlaylist?.id,
+        itemId: targetItem?.itemId,
+        suggestion: sug,
+      })) setMismatchConfirm(null);
+    } finally {
+      setMappingBusy(false);
+    }
   };
 
   const handleToggleFallback = (providerId: string) => {
@@ -360,7 +366,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
                     : 'text-rose-600 dark:text-rose-400'
                 }`}
               >
-                {currentConfig.scheduleAvailable ? 'Verified listings present' : 'Missing schedule'}
+                {currentConfig.scheduleAvailable ? 'Verified listings present' :
+                  (!targetItem && channel.epgVerificationReason) || 'No usable programmes for this mapping'}
               </span>
             </div>
           </div>
@@ -368,12 +375,15 @@ export const SmartEpgMatcherModal: React.FC = () => {
           {/* Lock / Reset / Remove Controls */}
           <div className="flex flex-wrap items-center gap-2">
             <button
+              disabled={mappingBusy}
               onClick={() =>
                 updateSmartEpgConfig({
                   channelId: channel.id,
                   playlistId: targetPlaylist?.id,
                   itemId: targetItem?.itemId,
-                  patch: { locked: !currentConfig.locked },
+                  patch: channel.epgOverride?.selectedSuggestionId || targetItem?.epgOverride?.selectedSuggestionId
+                    ? { locked: !currentConfig.locked }
+                    : { ...currentConfig, locked: !currentConfig.locked },
                 })
               }
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
@@ -565,7 +575,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
 
                             <button
                               type="button"
-                              onClick={() => handleSelectSuggestion(sug)}
+                              onClick={() => void handleSelectSuggestion(sug)}
+                              disabled={mappingBusy}
                               className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
                                 isSelected
                                   ? 'bg-emerald-600 text-white'

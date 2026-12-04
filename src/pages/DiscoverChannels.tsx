@@ -50,7 +50,7 @@ import {
 
 export const DiscoverChannels: React.FC = () => {
   const {
-    countries: COUNTRIES, catalogCategories, catalogLanguages: languages, rememberChannels,
+    countries: COUNTRIES, catalogCategories, catalogLanguages: languages, rememberChannels, epgRevision, catalogBrowseSnapshot, saveCatalogBrowseSnapshot,
     programmesByChannel,
     playlists,
     stateReady,
@@ -110,9 +110,7 @@ export const DiscoverChannels: React.FC = () => {
 
   const countryBtnRef = useRef<HTMLDivElement | null>(null);
 
-  const [catalog, setCatalog] = useState<{
-    channels: Channel[]; total: number; more: boolean; key: string; page: number;
-  } | null>(null);
+  const [catalog, setCatalog] = useState(catalogBrowseSnapshot);
   const [catalogPosition, setCatalogPosition] = usePreference('discover:catalog-page', { query: '', page: 0 }, true);
   const [selectAllLoading, setSelectAllLoading] = useState(false);
   const selectAllRequest = useRef<AbortController | null>(null);
@@ -137,7 +135,7 @@ export const DiscoverChannels: React.FC = () => {
   }, [catalogPosition.query, query, setCatalogPosition]);
 
   const completedJobs = jobs.filter(job => job.completedAt).map(job => job.id).join(',');
-  const catalogKey = `${query}&page=${page}`;
+  const catalogKey = `${query}&page=${page}&epg_revision=${epgRevision}`;
   const updatingCatalog = jobs.some(job => job.status === 'running' || job.status === 'queued');
   const refreshCatalogPage = useLiveRefresh(catalogKey, completedJobs, updatingCatalog ? 20000 : 60000,
     async (key, signal) => ({
@@ -160,8 +158,11 @@ export const DiscoverChannels: React.FC = () => {
     error => setLoadError(error instanceof Error ? error.message : String(error)),
   );
   useEffect(() => {
-    if (catalog) rememberChannels(catalog.channels);
-  }, [catalog?.channels, rememberChannels]);
+    if (catalog) {
+      rememberChannels(catalog.channels);
+      saveCatalogBrowseSnapshot(catalog);
+    }
+  }, [catalog, rememberChannels, saveCatalogBrowseSnapshot]);
   const channels = catalog?.channels ?? [];
   const total = catalog?.total ?? 0;
   const more = catalog?.more ?? false;

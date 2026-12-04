@@ -16,7 +16,10 @@ import { computePlaylistStats } from '../services/playlistSerializer';
 
 export const Dashboard: React.FC = () => {
   const {
-    channels,
+    workspaceChannels: channels,
+    channels: availableForValidation,
+    catalogTotal,
+    stateReady,
     channelMap,
     epgCoverage,
     playlists,
@@ -134,7 +137,7 @@ export const Dashboard: React.FC = () => {
             <span>Find Missing EPG ({missingEpgIds.length.toLocaleString()})</span>
           </button>
           <button
-            onClick={() => runBulkStreamValidation(channels.map((c) => c.id), 'Validate All Catalog Streams')}
+            onClick={() => runBulkStreamValidation(availableForValidation.map((c) => c.id), 'Validate All Catalog Streams')}
             className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B] bg-white dark:bg-[#171A1D] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-[#1F242A] transition-colors whitespace-nowrap"
           >
             <RefreshCw className="w-4 h-4 text-neutral-500" />
@@ -194,13 +197,13 @@ export const Dashboard: React.FC = () => {
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-neutral-200 dark:bg-[#242930] rounded-xl overflow-hidden border border-neutral-200 dark:border-[#242930]">
           <div className="bg-white dark:bg-[#171A1D] p-5">
             <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
-              Available channels
+              Workspace channels
             </p>
             <p className="mt-2 text-2xl font-display font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
-              {stats.totalChannels}
+              {stateReady ? stats.totalChannels : '—'}
             </p>
             <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-              Across {stats.countriesCount} countries
+              {catalogTotal === null ? 'Catalog total loading…' : `${catalogTotal.toLocaleString()} feeds in the full catalog`}
             </p>
           </div>
 
@@ -209,10 +212,10 @@ export const Dashboard: React.FC = () => {
               Channels with EPG
             </p>
             <p className="mt-2 text-2xl font-display font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-              {stats.channelsWithEpg}
+              {stateReady ? stats.channelsWithEpg : '—'}
             </p>
             <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-              {stats.verifiedEpg} verified · {stats.partialEpg} partial
+              {stateReady ? `${stats.verifiedEpg} verified · ${stats.partialEpg} partial` : 'Loading EPG status…'}
             </p>
           </div>
 
@@ -221,10 +224,10 @@ export const Dashboard: React.FC = () => {
               Overall EPG coverage
             </p>
             <p className="mt-2 text-2xl font-display font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
-              {stats.overallEpgCoverage}%
+              {stateReady ? `${stats.overallEpgCoverage}%` : '—'}
             </p>
             <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-              {stats.missingEpg + stats.potentialEpg} without verified EPG
+              {stateReady ? `${stats.missingEpg + stats.potentialEpg} without verified EPG` : 'Loading EPG status…'}
             </p>
           </div>
 
@@ -233,13 +236,13 @@ export const Dashboard: React.FC = () => {
               Stream health
             </p>
             <p className="mt-2 text-2xl font-display font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
-              {stats.workingStreams}
+              {stateReady ? stats.workingStreams : '—'}
               <span className="text-sm font-normal text-neutral-400 dark:text-neutral-500">
-                /{stats.totalChannels}
+                /{stateReady ? stats.totalChannels : '—'}
               </span>
             </p>
             <p className="mt-1 text-xs tabular-nums">
-              <span className="text-emerald-600 dark:text-emerald-400">{stats.workingStreams} working</span>
+              <span className="text-emerald-600 dark:text-emerald-400">{stateReady ? stats.workingStreams : '—'} working</span>
               <span className="text-neutral-400 mx-1">·</span>
               <span className="text-rose-600 dark:text-rose-400">{stats.unavailableStreams} down</span>
             </p>
@@ -414,7 +417,7 @@ export const Dashboard: React.FC = () => {
               </svg>
               <div className="absolute inset-0 flex flex-col items-center justify-center">
                 <span className="text-xl font-display font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
-                  {stats.overallEpgCoverage}%
+                  {stateReady ? `${stats.overallEpgCoverage}%` : '—'}
                 </span>
                 <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
                   EPG ratio
@@ -453,7 +456,7 @@ export const Dashboard: React.FC = () => {
           <div className="pt-4 border-t border-neutral-200 dark:border-[#242930] grid grid-cols-3 gap-3 text-center">
             <div>
               <p className="text-lg font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
-                {stats.workingStreams}
+                {stateReady ? stats.workingStreams : '—'}
               </p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">Working streams</p>
             </div>

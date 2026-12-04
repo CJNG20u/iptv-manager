@@ -330,3 +330,104 @@ class BulkTests(unittest.TestCase):
         with store.database() as db:
             row = db.execute("SELECT next FROM epg_bulk_sources WHERE id='iptv-epg-mx'").fetchone()
         self.assertAlmostEqual(row["next"] - start, 4 * 3600, delta=2)
+
+    def test_select_and_lock_adn40_verifies_the_source_and_publishes_the_global_guide(self):
+        import json
+        from backend import jobs, schedules
+        from backend.catalog import make_channel, stream
+        from test_backend import TestClient
+
+        client = TestClient()
+        now = engine.now()
+        provider = "bulk:iptv-epg-mx"
+        feed_id = "ADN40.mx@SD"
+        feed = make_channel(feed_id, "ADN40", [stream("https://example.org/adn40")],
+                            feedCountry={"code": "MX"}, feed="SD")
+        playlist = dict(id="news", updatedAt=now.isoformat(), items=[
+            dict(itemId="adn-item", channelId=feed_id, order=0, publishedId="adn-permanent"),
+        ])
+        deployment = dict(id="news-deployment", playlistId="news", slug="news", status="active",
+                          currentVersion=0, versions=[], accessTokenEnabled=False, epgDurationDays=3,
+                          refreshIntervalHours=12, autoStreamUpdates=False, autoEpgUpdates=False)
+        bulk_epg.stage(io.BytesIO(guide().replace(b"Example.mx", b"adn40.mx")
+                                 .replace(b">News<", b">ADN Noticias<")
+                                 .replace(b"<programme", b'<channel id="empty.mx"><display-name>Empty</display-name></channel><programme')),
+                       "iptv-epg-mx", "adn-guide")
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='adn-guide' WHERE id='iptv-epg-mx'")
+            db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
+                       (feed_id, "MX", "ADN40", "MX", json.dumps(feed)))
+            store.put(db, "playlist", playlist)
+            store.put(db, "deployment", deployment)
+
+        path = f"/api/v1/channels/{feed_id}/epg"
+        missing_mapping = dict(providerId=provider, providerChannelId="empty.mx",
+                               selectedSuggestionId=schedules.identity(provider, "empty.mx", feed_id), approved=True)
+        result = client.request("PATCH", path, json=missing_mapping).json()
+        self.assertEqual(result["channel"]["epgStatus"], "potential")
+        self.assertFalse(result["channel"]["epgOverride"]["scheduleAvailable"])
+        self.assertIn("no usable programmes", result["channel"]["epgVerificationReason"])
+        self.assertEqual(result["programmes"], [])
+        self.assertEqual(client.get("/api/v1/catalog", params={"q": "ADN 40", "epg_status": "potential"}).json()["total"], 1)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+
+        match = next(s for s in client.get(f"/api/v1/epg/match/{feed_id}", params={"mode": "manual", "q": "adn40"}).json()["suggestions"]
+                     if s["providerId"] == provider)
+        self.assertEqual(match["programmes"][0]["title"], "ADN Noticias")
+        result = client.request("PATCH", path, json={
+            "providerId": match["providerId"], "providerChannelId": match["providerChannelId"],
+            "selectedSuggestionId": match["suggestionId"], "approved": True,
+        }).json()
+        self.assertEqual(result["channel"]["epgStatus"], "verified")
+        self.assertEqual(result["programmes"][0]["title"], "ADN Noticias")
+        self.assertEqual(client.get("/api/v1/catalog", params={"q": "ADN 40", "epg_status": "potential"}).json()["total"], 0)
+        self.assertEqual(client.get("/api/v1/catalog", params={"q": "ADN 40", "epg_status": "verified"}).json()["total"], 1)
+        client.request("PATCH", path, json={"locked": True})
+        with store.database() as db:
+            saved = store.channel(db, feed_id)["epgOverride"]
+            self.assertTrue(saved["locked"])
+            self.assertEqual(saved["providerChannelId"], "adn40.mx")
+            rows = db.execute("SELECT body FROM jobs").fetchall()
+        self.assertEqual(len(rows), 1)
+        job = json.loads(rows[0]["body"])
+        self.assertEqual(job["type"], "deployment_refresh")
+        jobs.execute(job)
+        self.assertIn('tvg-id="adn-permanent"', client.get("/playlists/news/playlist.m3u").text)
+        xml = client.get("/playlists/news/guide.xml").text
+        self.assertIn('channel="adn-permanent"', xml)
+        self.assertIn("ADN Noticias", xml)
+
+        # A playlist override must not supply the unscoped channel guide.
+        playlist["items"][0]["epgOverride"] = {**missing_mapping, "locked": True, "verificationPending": True}
+        with store.database() as db:
+            store.put(db, "playlist", playlist)
+        state = TestClient().get("/api/v1/state").json()
+        self.assertEqual(state["catalogTotal"], 1)
+        self.assertEqual(state["programmesByChannel"]["adn-item"], [])
+        self.assertEqual(state["programmesByChannel"][feed_id][0]["title"], "ADN Noticias")
+        self.assertTrue(state["channels"][0]["epgOverride"]["locked"])
+
+    def test_workspace_membership_uses_persisted_data_not_catalog_searches(self):
+        import json
+        from backend.catalog import make_channel, stream
+        from test_backend import TestClient
+        client = TestClient()
+
+        def feed(cid):
+            return make_channel(cid, cid, [stream("https://example.org/live")], feedCountry={"code": "MX"})
+        with store.database() as db:
+            for cid in ("Playlist.mx@SD", "Healthy.mx@SD", "Found.mx@SD", "Browse.mx@SD"):
+                db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
+                           (cid, "MX", cid, "MX", json.dumps(feed(cid))))
+            store.put(db, "playlist", dict(id="playlist", items=[dict(itemId="p", channelId="Playlist.mx@SD")]))
+            store.put(db, "channel", {**feed("Healthy.mx@SD"), "streamStatus": "verified"})
+            store.put(db, "discovery", dict(id="saved", results={"Found.mx@SD": {"epgVerified": True}}))
+        read = lambda: client.get("/api/v1/state?include_activity=false").json()
+        before = read()
+        self.assertEqual({channel["id"] for channel in before["channels"]},
+                         {"Playlist.mx@SD", "Healthy.mx@SD", "Found.mx@SD"})
+        self.assertEqual(before["catalogTotal"], 4)
+        self.assertEqual(client.get("/api/v1/catalog", params={"q": "Browse"}).json()["total"], 1)
+        self.assertEqual(client.get("/api/v1/channels/Browse.mx@SD").status_code, 200)
+        self.assertEqual(read()["channels"], before["channels"])

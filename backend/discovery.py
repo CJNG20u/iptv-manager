@@ -76,7 +76,13 @@ def with_epg(db, ch, start, assessment=None):
     provider_name = schedules.provider_name(db, provider)
     programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider_name, start)
     full_dates = len(engine.schedule_days(schedule, start)) == 3
-    return {**ch, "epgStatus": status, "potentialEpg": status == "potential", "xmltvChannelId": feed,
+    reason = None
+    if not schedule:
+        reason = ("The selected XMLTV source has no usable programmes in the current guide window."
+                  if config.get("approved") and not config.get("removed") else
+                  "A possible EPG mapping exists, but no usable programmes were verified."
+                  if status == "potential" else "No usable EPG source is mapped to this feed.")
+    return {**ch, "epgStatus": status, "epgVerificationReason": reason, "potentialEpg": status == "potential", "xmltvChannelId": feed,
             "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
             "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
             "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
@@ -141,8 +147,8 @@ def _where(db, filters):
     elif not f["include_international"]:
         clauses.append("c.feed_international=0")
     if f["q"]:
-        clauses.append("instr(lower(c.name || ' ' || c.id), lower(?))>0")
-        values.append(f["q"][:200])
+        clauses.append("instr(lower(replace(c.name || ' ' || c.id, ' ', '')), lower(?))>0")
+        values.append(f["q"][:200].replace(" ", ""))
     if f["resolution"] != "All":
         clauses.append("json_extract(COALESCE(d.body,c.body), '$.resolution')=?")
         values.append(f["resolution"])
