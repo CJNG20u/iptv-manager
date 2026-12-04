@@ -6,8 +6,9 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from threading import Thread
 
-from . import cancellation, catalog, discovery, engine, schedules
+from . import bulk_epg, cancellation, catalog, discovery, engine, schedules
 from .cancellation import JobCancelled as Cancelled
 from .playlist_folders import catalog_country_names, ordered_items
 from .playlist import render
@@ -89,12 +90,21 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
             except Exception:
                 errors.add("Custom XMLTV retrieval failed")
             continue
+        with database() as db:
+            selected_guide, selected_provider, _ = schedules.selected(db, ch, item, mode, start, end)
+        if selected_provider and selected_provider.startswith("bulk:") and selected_guide:
+            continue
+        if (config.get("providerId") or "").startswith("bulk:") and config.get("locked"):
+            errors.add("Locked bulk XMLTV mapping has no usable programmes")
+            continue
         choices = schedules.mappings(feed)
         primary = config.get("selectedSuggestionId")
         if primary or config.get("locked") or mode != "automatic":
             identities = ([primary] if config.get("approved") else []) + config.get("fallbackProviderIds", [])
-            choices = [(site, row) for key in identities for site, row in choices
-                       if schedules.identity(site, row.get("site_id"), feed) == key]
+            explicit = [(site, row) for key in identities for site, row in choices
+                        if schedules.identity(site, row.get("site_id"), feed) == key]
+            choices = explicit if config.get("locked") or mode != "automatic" else explicit + [
+                row for row in choices if row not in explicit]
         for rank, (site, row) in enumerate(choices):
             pending[rank, site].append((feed, row))
         if feed == engine.AZTECA_DELAYED and not config and mode == "automatic":
@@ -627,7 +637,8 @@ def publish(job, deployment, playlist, pairs, start, failures):
         if current["currentVersion"]:
             previous = db.execute("SELECT health FROM releases WHERE deployment=? AND version=?",
                                   (did, current["currentVersion"])).fetchone()
-            if previous and failures and count["covered"] < json.loads(previous[0])["coverage"]["covered"]:
+            if (previous and (failures or not count["covered"])
+                    and count["covered"] < json.loads(previous[0])["coverage"]["covered"]):
                 raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
                             playlist.get("folders", []), catalog_country_names(db))
@@ -743,6 +754,7 @@ def schedule(db):
 
 def worker():
     initialize()
+    Thread(target=bulk_epg.worker, daemon=True, name="bulk-epg").start()
     with database() as db:
         for row in db.execute("SELECT body FROM jobs WHERE status='running'").fetchall():
             job = json.loads(row[0])
@@ -755,7 +767,7 @@ def worker():
     while True:
         with database() as db:
             schedule(db)
-            row = db.execute("SELECT body FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            row = db.execute("SELECT body FROM jobs WHERE status='queued' ORDER BY CASE WHEN json_extract(body,'$.type')='deployment_refresh' THEN 0 ELSE 1 END, created LIMIT 1").fetchone()
             if row:
                 job = json.loads(row[0])
                 update(db, job, status="running")

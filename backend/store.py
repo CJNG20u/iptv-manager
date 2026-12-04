@@ -63,6 +63,8 @@ def initialize():
             db.execute("ALTER TABLE catalog ADD COLUMN epg_mapped INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE INDEX IF NOT EXISTS catalog_feed_countries ON catalog(feed_countries)")
         db.execute("CREATE INDEX IF NOT EXISTS catalog_epg_mapped ON catalog(epg_mapped, feed_international, feed_countries)")
+        from . import bulk_epg
+        bulk_epg.initialize(db)
 
 
 def put(db, kind, value, key=None):

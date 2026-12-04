@@ -1,3 +1,4 @@
+import { BulkEpgSettings } from '../components/BulkEpgSettings';
 import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
@@ -382,6 +383,7 @@ export const Settings: React.FC = () => {
         <button type="button" onClick={refreshCatalog}
           className="px-3 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-[#2D333B]">Refresh IPTV-org Catalog</button>
       </section>
+      <BulkEpgSettings />
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="rounded-xl bg-white dark:bg-[#171A1D] border border-neutral-200 dark:border-[#242930] p-6 space-y-3">
           <h2 className="text-base font-display font-semibold">Administrator Authentication</h2>

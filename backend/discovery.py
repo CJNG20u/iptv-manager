@@ -2,7 +2,7 @@
 import json
 import math
 
-from . import engine, schedules
+from . import bulk_epg, engine, schedules
 from .store import get
 
 EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
@@ -51,18 +51,28 @@ def with_epg(db, ch, start):
     config = ch.get("epgOverride") or {}
     schedule, provider, fetched = schedules.selected(
         db, ch, {}, "automatic", start, schedules.window(start, 3))
-    programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider, start)
     hours = coverage_hours(schedule)
     mapping = next((row for site, row in choices if site == provider), None)
     key = mapping.get("site_id") if mapping is not None else config.get("providerChannelId")
     full_id = schedules.identity(provider, key, feed) if mapping is not None else config.get("selectedSuggestionId")
+    provider_name = provider
+    if provider and provider.startswith("bulk:"):
+        source = db.execute("SELECT body FROM epg_bulk_sources WHERE id=?", (provider[5:],)).fetchone()
+        if source:
+            provider_name = json.loads(source["body"])["name"]
+        if not key:
+            bulk = next(bulk_epg.exact_schedules(db, ch, start, schedules.window(start, 3)), None)
+            if bulk:
+                _, _, key, _ = bulk
+                full_id = schedules.identity(provider, key, feed)
+    programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider_name, start)
     full_dates = len(engine.schedule_days(schedule, start)) == 3
     status = "verified" if schedule else "not_tested" if choices else "missing"
-    return {**ch, "epgStatus": status, "potentialEpg": bool(choices), "xmltvChannelId": feed,
+    return {**ch, "epgStatus": status, "potentialEpg": bool(choices or schedule), "xmltvChannelId": feed,
             "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
             "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
             "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
-                                  providerName=provider, xmltvId=feed, timezone=ch["feed"]["timezone"],
+                                  providerName=provider_name, xmltvId=feed, timezone=ch["feed"]["timezone"],
                                   timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"], coverageHours=hours,
                                   matchConfidence=100 if mapping is not None else 0,
                                   status="verified", lastFetchedAt=fetched)] if provider else [],
@@ -151,11 +161,14 @@ def _where(db, filters):
         clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
         values.append(f["language"])
     if f["epg_status"] == "potential":
-        clauses.append("c.epg_mapped=1")
+        clauses.append(f"(c.epg_mapped=1 OR {bulk_epg.POTENTIAL_SQL})")
     elif f["epg_status"] in {"verified", "has_epg"}:
         statuses = ("verified",) if f["epg_status"] == "verified" else ("verified", "partial")
-        clauses.append("json_extract(COALESCE(d.body,c.body),'$.epgStatus') IN (" +
-                       ",".join("?" for _ in statuses) + ")")
+        existing = ("json_extract(COALESCE(d.body,c.body),'$.epgStatus') IN (" +
+                    ",".join("?" for _ in statuses) + ")")
+        automatic = ("COALESCE(json_extract(d.body,'$.epgOverride.locked'),0)=0 AND "
+                     "COALESCE(json_extract(d.body,'$.epgOverride.removed'),0)=0")
+        clauses.append(f"({existing} OR ({automatic} AND {bulk_epg.POTENTIAL_SQL}))")
         values.extend(statuses)
     elif f["epg_status"] != "All":
         clauses.append("json_extract(COALESCE(d.body,c.body),'$.epgStatus')=?")

@@ -7,8 +7,9 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import time
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Literal
@@ -20,11 +21,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import discovery, engine, schedules
+from . import bulk_epg, discovery, engine, schedules
 from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, discovery_signature,
                    discovery_summary, enqueue, pause_discovery, record_probe,
                    resume_discovery, selected_stream, update)
-from .network import download
+from .network import download, endpoint
 from .playlist import ASSETS, import_m3u, render
 from .playlist_folders import catalog_country_names, ordered_items, validate_organization
 from .probe import probe
@@ -32,6 +33,7 @@ from .store import channel, collect, database, get, initialize, put, timestamp
 
 API = "/api/v1"
 PROBE_SLOTS = BoundedSemaphore(4)
+BULK_TEST_SLOT = BoundedSemaphore(1)
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 
 
@@ -47,14 +49,17 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 @app.middleware("http")
 async def protect(request, call_next):
     path = request.url.path
-    if request.method not in {"GET", "HEAD", "OPTIONS", "DELETE"}:
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
         origin = request.headers.get("origin")
         if origin and origin != str(request.base_url).rstrip("/"):
             return JSONResponse({"detail": "Cross-origin write rejected"}, 403)
+    if request.method not in {"GET", "HEAD", "OPTIONS", "DELETE"}:
         length = request.headers.get("content-length", "")
         if not length.isdecimal() or int(length) > 20 * 1024 * 1024:
             return JSONResponse({"detail": "Request size exceeds the limit or is unknown"}, 413)
     password = os.getenv("ADMIN_PASSWORD")
+    if path.startswith(API + "/epg/sources") and not password:
+        return JSONResponse({"detail": "Set ADMIN_PASSWORD to manage XMLTV sources"}, 403)
     if password and (path.startswith(API) or path == "/"):
         credentials = base64.b64encode(f"{os.getenv('ADMIN_USERNAME', 'admin')}:{password}".encode()).decode()
         if not hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Basic {credentials}".encode()):
@@ -501,22 +506,142 @@ def replacements(cid: str):
     return additions
 
 
+def bulk_source(db, source_id):
+    return db.execute("SELECT * FROM epg_bulk_sources WHERE id=?", (source_id,)).fetchone() or missing("XMLTV source not found")
+
+
+@app.get(API + "/epg/sources")
+def bulk_sources():
+    with database() as db:
+        rows = db.execute("SELECT * FROM epg_bulk_sources ORDER BY json_extract(body,'$.priority'),id").fetchall()
+        return [bulk_epg.public_source(db, row) for row in rows]
+
+
+@app.post(API + "/epg/sources/test")
+def test_bulk_source(value: dict):
+    url, options = bulk_epg.config(value)
+    if not BULK_TEST_SLOT.acquire(blocking=False):
+        raise HTTPException(429, "Another XMLTV test is already running")
+    owner = uuid4().hex
+    leased = False
+    try:
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT * FROM epg_bulk_sources WHERE url=?", (url,)).fetchone()
+            if existing and existing["generation"] and not existing["error"]:
+                stats = json.loads(existing["stats"])
+                stats.pop("digest", None)
+                return {**stats, "reused": True}
+            if existing and existing["lease_until"] > time.time():
+                raise HTTPException(409, "This source is already refreshing")
+            if existing and existing["next"] > time.time() and existing["error"]:
+                raise HTTPException(429, "This source will retry after its current backoff")
+            if existing and not existing["generation"] and json.loads(existing["body"])["enabled"]:
+                raise HTTPException(409, "This source is registered. Use Refresh to queue a download.")
+            db.execute("DELETE FROM epg_bulk_test_leases WHERE expires<=?", (time.time(),))
+            if not db.execute("INSERT OR IGNORE INTO epg_bulk_test_leases VALUES (?,?,?)",
+                              (url, owner, time.time() + 1200)).rowcount:
+                raise HTTPException(409, "This source is already being tested")
+            leased = True
+        try:
+            return bulk_epg.test_source(url, options["timeout"])
+        except Exception as error:
+            raise HTTPException(422, str(error)[:240] if isinstance(error, (ValueError, TimeoutError))
+                                else "XMLTV could not be downloaded or parsed") from None
+    finally:
+        try:
+            if leased:
+                with database() as db:
+                    db.execute("DELETE FROM epg_bulk_test_leases WHERE url=? AND owner=?", (url, owner))
+        finally:
+            BULK_TEST_SLOT.release()
+
+
+@app.post(API + "/epg/sources")
+@app.put(API + "/epg/sources/{source_id}")
+def save_bulk_source(value: dict, source_id: str | None = None):
+    url, options = bulk_epg.config(value)
+    try:
+        endpoint(url, public_only=True)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = bulk_source(db, source_id) if source_id else None
+        source_id = source_id or uuid4().hex
+        alias = db.execute("SELECT id FROM epg_bulk_sources WHERE url=? AND id<>?", (url, source_id)).fetchone()
+        if alias:
+            raise HTTPException(409, "This XMLTV URL is already registered")
+        if existing and existing["lease_until"] > time.time():
+            raise HTTPException(409, "Wait for the current refresh to finish")
+        if existing and existing["url"] == url:
+            db.execute("UPDATE epg_bulk_sources SET body=? WHERE id=?", (json.dumps(options), source_id))
+        elif existing:
+            db.execute("""UPDATE epg_bulk_sources SET url=?,body=?,etag=NULL,modified=NULL,next=0,
+                status='pending',error=NULL,failures=0 WHERE id=?""", (url, json.dumps(options), source_id))
+        else:
+            db.execute("INSERT INTO epg_bulk_sources(id,url,body) VALUES (?,?,?)", (source_id, url, json.dumps(options)))
+        return bulk_epg.public_source(db, bulk_source(db, source_id))
+
+
+@app.delete(API + "/epg/sources/{source_id}")
+def delete_bulk_source(source_id: str):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        source = bulk_source(db, source_id)
+        if source["lease_until"] > time.time():
+            raise HTTPException(409, "Wait for the current refresh to finish")
+        db.execute("DELETE FROM epg_bulk_sources WHERE id=?", (source_id,))
+    return {}
+
+
+@app.post(API + "/epg/sources/{source_id}/refresh")
+def refresh_bulk_source(source_id: str):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        source = bulk_source(db, source_id)
+        if source["lease_until"] > time.time():
+            return {"queued": False}
+        options = json.loads(source["body"])
+        if not options["enabled"]:
+            raise HTTPException(409, "Enable the source before refreshing")
+        if source["error"] and source["next"] > time.time():
+            raise HTTPException(429, "This source will retry after its current backoff")
+        if source["successful"] and engine.now() - datetime.fromisoformat(source["successful"]) < timedelta(minutes=15):
+            raise HTTPException(429, "This source was refreshed within the last 15 minutes")
+        db.execute("UPDATE epg_bulk_sources SET next=0,status='pending' WHERE id=?", (source_id,))
+    return {"queued": True}
+
+
+@app.get(API + "/epg/sources/{source_id}/channels")
+def bulk_source_channels(source_id: str, q: str = "", page: int = 0):
+    page = max(0, min(page, 10000))
+    q = q.strip()[:120]
+    with database() as db:
+        source = bulk_source(db, source_id)
+        rows = db.execute("""SELECT id,name,language FROM epg_bulk_channels WHERE source=? AND generation=?
+            AND (instr(lower(name),lower(?))>0 OR instr(lower(id),lower(?))>0) ORDER BY id LIMIT 51 OFFSET ?""",
+            (source_id, source["generation"], q, q, page * 50)).fetchall()
+    return {"channels": [dict(row) for row in rows[:50]], "more": len(rows) > 50}
+
+
 @app.get(API + "/epg/match/{cid}")
 def match(cid: str, mode: str = "automatic", q: str = ""):
     with database() as db:
         ch = channel_or_404(db, cid)
         start = engine.now()
-        results = schedules.candidates(db, ch, start)
+        results = schedules.candidates(db, ch, start, query=q[:120], manual=mode == "manual")
         feed = ch.get("sourceFeedId") or cid
-        for candidate in results:
-            guide, _ = schedules.cached(db, candidate["providerId"], feed, candidate["providerChannelId"],
-                                        start, schedules.window(start, 3))
-            candidate["programmes"] = [schedules.programme(cid, guide[slot], candidate["providerName"])
-                                        for slot in sorted(guide)[:50]]
         if q:
             results = [candidate for candidate in results if q.casefold() in " ".join(
                 str(candidate[key]) for key in ("providerName", "providerChannelName", "providerChannelId")).casefold()]
-        return {"channelId": cid, "mode": mode, "suggestions": results, "provenance": "verified_backend"}
+        for candidate in results[:60]:
+            guide, _ = schedules.cached(db, candidate["providerId"], feed, candidate["providerChannelId"],
+                                        start, schedules.window(start, 3))
+            preview_limit = 12 if candidate["providerId"].startswith("bulk:") else 50
+            candidate["programmes"] = [schedules.programme(cid, guide[slot], candidate["providerName"])
+                                        for slot in sorted(guide)[:preview_limit]]
+        return {"channelId": cid, "mode": mode, "suggestions": results[:60], "provenance": "verified_backend"}
 
 
 @app.post(API + "/jobs")

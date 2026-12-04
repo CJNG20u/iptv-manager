@@ -44,6 +44,7 @@ try {
   let fail = false;
   let resultDelay = 0;
   let catalogRequests = 0;
+  const providerSources = [];
   const getActivity = () => ({
     jobs: [{ id: 'job', type: 'channel_discovery', title: 'Batch scan', status: 'running', progress: processed }],
     logs: [],
@@ -56,8 +57,24 @@ try {
   await page.route('**/api/v1/**', async route => {
     const { pathname, searchParams } = new URL(route.request().url());
     const send = json => route.fulfill({ json });
+    if (pathname.endsWith('/epg/sources/test')) return send({ channels: 1, programmes: 12, downloadBytes: 16384 });
+    if (pathname.endsWith('/epg/sources')) {
+      if (route.request().method() === 'GET') return send(providerSources);
+      const source = { ...route.request().postDataJSON(), id: 'fixture', stats: { channels: 1, programmes: 12 },
+        cache: 'fresh', status: 'ready', matchedFeeds: 1, verifiedMappings: 1 };
+      providerSources.push(source);
+      return send(source);
+    }
+    if (pathname.endsWith('/epg/sources/fixture/channels')) {
+      const channels = searchParams.get('q') === 'no-match' ? [] : [{ id: 'fixture.mx', name: 'Fixture channel' }];
+      return send({ channels, more: false });
+    }
+    if (pathname.endsWith('/epg/sources/fixture') && route.request().method() === 'DELETE') {
+      providerSources.length = 0;
+      return send({});
+    }
     if (pathname.endsWith('/state')) return send({
-      channels: [], playlists: [], deployments: [], settings: {}, programmesByChannel: {},
+      channels: [], playlists: [], deployments: [], settings: { authEnabled: true }, programmesByChannel: {},
       catalog: { countries: [{ code: 'US', name: 'USA', flag: '🇺🇸' }], languages: [{ name: 'English' }], categories: [{ name: 'News' }] },
       ...getActivity(),
     });
@@ -139,8 +156,27 @@ try {
   assert.equal(await sorting.inputValue(), 'name_desc');
   assert.match(await panel.getByRole('button', { name: 'Verified EPG', exact: true }).getAttribute('class'), /border-emerald/);
   assert.equal(await page.evaluate(() => scrollY), 730);
+  await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Add XMLTV source' }).click();
+  const editor = page.getByRole('dialog', { name: 'XMLTV source' });
+  await editor.getByLabel('Provider name').fill('Fixture source');
+  await editor.getByLabel('XMLTV URL').fill('https://example.org/guide.xml.gz');
+  await editor.getByLabel('Country codes (blank for worldwide)').fill('MX, US');
+  await editor.getByRole('button', { name: 'Test source' }).click();
+  await editor.getByText(/12 programme entries/).waitFor();
+  await editor.getByRole('button', { name: 'Save source' }).click();
+  const providerCard = page.locator('article').filter({ hasText: 'Fixture source' });
+  await providerCard.getByRole('button', { name: 'Browse channels' }).click();
+  const browserDialog = page.getByRole('dialog', { name: 'Browse XMLTV channels' });
+  await browserDialog.getByText('fixture.mx').waitFor();
+  await browserDialog.getByRole('textbox').fill('no-match');
+  await browserDialog.getByText('No matching cached channels.').waitFor();
+  await browserDialog.getByRole('button', { name: 'Close' }).click();
+  await providerCard.getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete source', exact: true }).click();
+  await providerCard.waitFor({ state: 'hidden' });
   assert.deepEqual(errors, []);
-  console.log('Chromium discovery polling, focus, selection, API failure, and reload checks passed');
+  console.log('Chromium discovery polling, focus, selection, API failure, reload, and XMLTV source management checks passed');
 } finally {
   await browser?.close();
   server.close();

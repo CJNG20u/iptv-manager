@@ -1,0 +1,224 @@
+import gzip
+import io
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from defusedxml.common import DTDForbidden
+
+from backend import bulk_epg, engine, store
+
+
+def guide():
+    now = engine.now()
+    start = now.strftime("%Y%m%d%H%M%S %z")
+    stop = (now + bulk_epg.timedelta(hours=2)).strftime("%Y%m%d%H%M%S %z")
+    return (f'<tv><channel id="Example.mx"><display-name lang="es">Example</display-name></channel>'
+            f'<programme channel="Example.mx" start="{start}" stop="{stop}"><title>News</title></programme></tv>').encode()
+
+
+class BulkTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        patcher = patch.object(store, "DATA", Path(directory.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        store.initialize()
+
+    def test_incremental_gzip_and_xml_limits(self):
+        plain = list(bulk_epg.records(io.BytesIO(guide())))
+        self.assertEqual(len(plain), 2)
+        self.assertEqual(list(bulk_epg.records(io.BytesIO(gzip.compress(guide())))), plain)
+        with self.assertRaises(DTDForbidden):
+            list(bulk_epg.records(io.BytesIO(b'<!DOCTYPE tv SYSTEM "file:///etc/passwd"><tv/>')))
+        with self.assertRaisesRegex(ValueError, "decompressed size"):
+            list(bulk_epg.records(io.BytesIO(gzip.compress(guide())), limit=25))
+
+    def test_generation_cache_reuse_and_failed_refresh(self):
+        def download(url, output, **kwargs):
+            output.write(gzip.compress(guide()))
+            return 200, output.tell(), {"ETag": '"v1"'}
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET next=? WHERE id='iptv-epg-us'", (time.time() + 10000,))
+        source = bulk_epg.claim()
+        self.assertIsNone(bulk_epg.claim())
+        with patch.object(bulk_epg, "download_file", side_effect=download):
+            self.assertTrue(bulk_epg.refresh(source))
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET next=0 WHERE id=?", (source["id"],))
+        source = bulk_epg.claim()
+        with patch.object(bulk_epg, "download_file", return_value=(304, 0, {})) as fetch:
+            self.assertTrue(bulk_epg.refresh(source))
+            self.assertEqual(fetch.call_args.kwargs["validators"], {"If-None-Match": '"v1"'})
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET next=0 WHERE id=?", (source["id"],))
+        with patch.object(bulk_epg, "download_file", side_effect=ValueError("offline")):
+            self.assertFalse(bulk_epg.refresh(bulk_epg.claim()))
+        with store.database() as db:
+            row = db.execute("SELECT * FROM epg_bulk_sources WHERE id=?", (source["id"],)).fetchone()
+            self.assertEqual(row["generation"], source["generation"])
+            self.assertEqual(row["status"], "error")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM epg_bulk_programmes").fetchone()[0], 1)
+
+    def test_country_exact_matching_discovery_and_locked_selection(self):
+        import json
+        from backend import discovery, schedules
+        from backend.catalog import make_channel, stream
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='fixture' WHERE id='iptv-epg-mx'")
+        bulk_epg.stage(io.BytesIO(guide()), 'iptv-epg-mx', 'fixture')
+        feed = make_channel("Example.mx@SD", "Example", [stream("https://example.org/stream")],
+                            feedCountry={"code": "MX"}, feed="SD")
+        now = engine.now()
+        end = now + bulk_epg.timedelta(days=3)
+        with store.database() as db:
+            db.execute("INSERT INTO catalog(id,country,name,feed_countries,body) VALUES(?,?,?,?,?)",
+                       (feed["id"], "MX", "Example", "MX", json.dumps(feed)))
+            for kind in ("channel_discovery", "find_working_channels"):
+                self.assertEqual(discovery.scope(db, {"countries": ["MX"]}, kind)["eligibleIds"], [feed["id"]])
+            cached, provider, _ = schedules.selected(db, feed, {}, "automatic", now, end)
+            self.assertTrue(cached)
+            self.assertEqual(provider, "bulk:iptv-epg-mx")
+            affiliate = {**feed, "id": "Example.mx@East"}
+            self.assertFalse(schedules.selected(db, affiliate, {}, "automatic", now, end)[0])
+            self.assertFalse(schedules.selected(db, {**feed, "feed": {"countryCodes": ["US"]}}, {}, "automatic", now, end)[0])
+            manual = next(s for s in schedules.candidates(db, affiliate, now, query="Example", manual=True)
+                          if s["providerId"] == provider)
+            self.assertEqual(manual["matchStatus"], "possible_match")
+            override = dict(providerId=provider, providerChannelId=manual["providerChannelId"],
+                            selectedSuggestionId=manual["suggestionId"], approved=True, locked=True)
+            self.assertTrue(schedules.selected(db, affiliate, {"epgOverride": override}, "automatic", now, end)[0])
+            self.assertFalse(schedules.selected(db, feed, {"epgOverride": {
+                "locked": True, "approved": True, "selectedSuggestionId": "other",
+            }}, "automatic", now, end)[0])
+
+    def test_source_crud_is_authorized_and_deduplicated(self):
+        import base64
+        import os
+        from test_backend import TestClient
+        client = TestClient()
+        root = "/api/v1/epg/sources"
+        body = dict(name="Fixture", url="https://example.org/feed.xml", countries=["CA", "MX"],
+                    intervalHours=4, priority=10, timeout=20)
+        with patch.dict(os.environ, {"ADMIN_PASSWORD": ""}):
+            self.assertEqual(client.post(root, json=body).status_code, 403)
+        headers = {"Authorization": "Basic " + base64.b64encode(b"admin:test-secret").decode()}
+        with patch.dict(os.environ, {"ADMIN_PASSWORD": "test-secret", "ADMIN_USERNAME": "admin"}), \
+                patch("backend.api.endpoint"):
+            self.assertEqual(client.get(root).status_code, 401)
+            with patch.object(bulk_epg, "download_file", side_effect=lambda url, output, **kwargs: (
+                    200, output.write(gzip.compress(guide())), {})):
+                self.assertEqual(client.post(root + "/test", headers=headers, json=body).json()["channels"], 1)
+            created = client.post(root, headers=headers, json=body)
+            self.assertEqual(created.status_code, 200)
+            self.assertEqual(client.post(root, headers=headers, json=body).status_code, 409)
+            sid = created.json()["id"]
+            path = root + "/" + sid
+            result = client.put(path, headers=headers, json={**body, "enabled": False, "priority": 3}).json()
+            self.assertEqual(result["priority"], 3)
+            self.assertFalse(result["enabled"])
+            self.assertEqual(client.post(path + "/refresh", headers=headers, json={}).status_code, 409)
+            self.assertEqual(client.get(path + "/channels", headers=headers).json(), {"channels": [], "more": False})
+            self.assertEqual(client.delete(path, headers=headers).status_code, 200)
+            store.initialize()
+            self.assertEqual(len(client.get(root, headers=headers).json()), 2)
+
+    def test_bulk_never_uses_private_host_allowlist(self):
+        import os
+        import socket
+        from backend.network import FetchError, endpoint
+        local = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        with patch.dict(os.environ, {"PRIVATE_SOURCE_HOSTS": "internal.example"}), \
+                patch("backend.network.socket.getaddrinfo", return_value=local):
+            self.assertEqual(endpoint("http://internal.example/")[2], "127.0.0.1")
+            with self.assertRaises(FetchError):
+                endpoint("http://internal.example/", public_only=True)
+
+    def test_batch_uses_bulk_without_reprobing_recent_verified_stream(self):
+        from backend import jobs
+        from backend.catalog import make_channel, stream
+        now = engine.now()
+        bulk_epg.stage(io.BytesIO(guide()), "iptv-epg-mx", "fixture")
+        feed = make_channel("Example.mx@SD", "Example", [stream("https://example.org/stream")],
+                            feedCountry={"code": "MX"}, feed="SD")
+        feed["streamStatus"] = feed["streams"][0]["status"] = "verified"
+        feed["lastValidatedAt"] = (now - bulk_epg.timedelta(hours=1)).isoformat()
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='fixture' WHERE id='iptv-epg-mx'")
+            store.put(db, "channel", feed)
+            job = jobs.enqueue(db, "find_working_channels", "Fixture", {})
+        with patch.object(jobs, "probe", side_effect=AssertionError("Recently verified stream was retested")), \
+                patch("backend.schedules.retrieve", side_effect=AssertionError("Bulk guide was already cached")):
+            result, _ = jobs._process_discovery_batch(job, {"kind": "find_working_channels"}, [feed["id"]], now)
+            self.assertTrue(result[feed["id"]]["bothVerified"])
+            self.assertTrue(result[feed["id"]]["cached"])
+
+    def test_test_lease_defers_scheduled_download(self):
+        with store.database() as db:
+            db.execute("INSERT INTO epg_bulk_test_leases VALUES (?, ?, ?)",
+                       (bulk_epg.DEFAULTS[0][2], "test", time.time() + 600))
+        self.assertEqual(bulk_epg.claim()["id"], "iptv-epg-us")
+        self.assertIsNone(bulk_epg.claim())
+
+    def test_large_guide_is_indexed_in_batches_and_falls_back_by_priority(self):
+        from backend import schedules
+        from backend.catalog import make_channel, stream
+        from datetime import timedelta
+        now = engine.now()
+        channels = '<channel id="Example.mx"><display-name>MX - Example</display-name></channel>'
+        programmes = []
+        for index in range(bulk_epg.BATCH * 2):
+            start = now + timedelta(seconds=index)
+            end = start + timedelta(seconds=1)
+            programmes.append(f'<programme channel="Example.mx" start="{start:%Y%m%d%H%M%S %z}" '
+                              f'stop="{end:%Y%m%d%H%M%S %z}"><title>Episode {index}</title></programme>')
+        payload = f"<tv>{channels}{''.join(programmes)}</tv>".encode()
+        stats = bulk_epg.stage(io.BytesIO(gzip.compress(payload)), "iptv-epg-mx", "fixture")
+        self.assertEqual(stats["programmes"], bulk_epg.BATCH * 2)
+        bulk_epg.stage(io.BytesIO(guide()), "iptv-epg-us", "fixture")
+        ch = make_channel("Example.mx@SD", "Example", [stream("https://example.org/stream")], feed="SD",
+                          feedCountry={"code": "MX"})
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='fixture'")
+            db.execute("""UPDATE epg_bulk_sources SET body=json_set(body,'$.countries',json('["MX"]'),'$.priority',200)
+                          WHERE id='iptv-epg-us'""")
+            self.assertEqual(schedules.selected(db, ch, {}, "automatic", now, now + timedelta(days=1))[1],
+                             "bulk:iptv-epg-mx")
+            db.execute("UPDATE epg_bulk_programmes SET stop=0 WHERE source='iptv-epg-mx'")
+            self.assertEqual(schedules.selected(db, ch, {}, "automatic", now, now + timedelta(days=1))[1],
+                             "bulk:iptv-epg-us")
+
+    def test_publish_uses_bulk_programmes_and_keeps_last_release_on_expiry(self):
+        from backend import jobs
+        from backend.catalog import make_channel, stream
+        from test_backend import TestClient
+        now = engine.now()
+        bulk_epg.stage(io.BytesIO(guide()), "iptv-epg-mx", "fixture")
+        feed = make_channel("Example.mx@SD", "Example", [stream("https://example.org/stream")],
+                            feedCountry={"code": "MX"}, feed="SD")
+        item = dict(itemId="item", channelId=feed["id"], order=0, publishedId="permanent-id")
+        playlist = dict(id="playlist", updatedAt=now.isoformat(), items=[item])
+        deployment = dict(id="deployment", playlistId=playlist["id"], slug="fixture", status="active",
+                          currentVersion=0, versions=[], accessTokenEnabled=False, epgDurationDays=3,
+                          refreshIntervalHours=12)
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_sources SET generation='fixture' WHERE id='iptv-epg-mx'")
+            store.put(db, "playlist", playlist)
+            store.put(db, "deployment", deployment)
+            job = jobs.enqueue(db, "deployment_refresh", "Fixture", {})
+        jobs.publish(job, deployment, playlist, [(feed, item)], now, [])
+        client = TestClient()
+        root = "/playlists/fixture/"
+        m3u = client.get(root + "playlist.m3u").text
+        xml = client.get(root + "guide.xml").text
+        self.assertIn('tvg-id="permanent-id"', m3u)
+        self.assertIn('channel="permanent-id"', xml)
+        self.assertIn("<title>News</title>", xml)
+        with store.database() as db:
+            db.execute("UPDATE epg_bulk_programmes SET stop=0")
+        with self.assertRaises(ValueError):
+            jobs.publish(job, deployment, playlist, [(feed, item)], now, [])
+        self.assertEqual(client.get(root + "guide.xml").text, xml)
