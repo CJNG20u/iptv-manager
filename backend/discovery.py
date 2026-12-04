@@ -148,6 +148,7 @@ def workspace_epg_channel(db, ch, assessment):
     provider = assessment.provider
     key = assessment.key
     config = ch.get("epgOverride") or {}
+    start = engine.now()
     full_id = (schedules.identity(provider, key, feed,
                                   config.get("customXmltvUrl", "") if provider == "custom" else "")
                if provider and key else None)
@@ -155,6 +156,7 @@ def workspace_epg_channel(db, ch, assessment):
     return {
         **ch,
         "epgStatus": assessment.status,
+        "epgClassification": classification(assessment.schedule, start, config),
         "epgVerificationReason": None,
         "potentialEpg": False,
         "xmltvChannelId": feed,
@@ -243,6 +245,23 @@ class EpgAssessment(NamedTuple):
     key: str | None
 
 
+def classification(schedule, start, config=None, days=3):
+    """Additive, honest schedule classification for UI and reports.
+
+    ``epgStatus`` keeps its historical meaning (a usable schedule exists) so
+    existing playlists do not change behaviour. This field distinguishes a
+    complete horizon from a partial provider and from a mapping whose cached
+    schedule has expired.
+    """
+    if schedule:
+        return "verified" if len(engine.schedule_days(schedule, start, days=days)) >= days else "partial"
+    config = config or {}
+    if (config.get("providerId") or config.get("customXmltvUrl")) and (
+            config.get("scheduleAvailable") or config.get("approved")):
+        return "expired"
+    return "missing"
+
+
 def assess_epg(db, ch, start, item=None, mode="automatic", *, consider_potential=True):
     item = item or {}
     config = item.get("epgOverride") or ch.get("epgOverride") or {}
@@ -271,7 +290,8 @@ def with_epg(db, ch, start, assessment=None):
                   if config.get("approved") and not config.get("removed") else
                   "A possible EPG mapping exists, but no usable programmes were verified."
                   if status == "potential" else "No usable EPG source is mapped to this feed.")
-    return {**ch, "epgStatus": status, "epgVerificationReason": reason, "potentialEpg": status == "potential", "xmltvChannelId": feed,
+    return {**ch, "epgStatus": status, "epgClassification": classification(schedule, start, config),
+            "epgVerificationReason": reason, "potentialEpg": status == "potential", "xmltvChannelId": feed,
             "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
             "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,
             "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
@@ -322,27 +342,33 @@ def _where(db, filters):
     f = normalise(filters)
     clauses, values = ["1=1"], []
     if f["countries"]:
-        selected = "(" + " OR ".join(
-            "instr(','||c.feed_countries||',', ?)>0" for _ in f["countries"]) + ")"
-        values.extend(f",{code}," for code in f["countries"])
+        selected = ("EXISTS (SELECT 1 FROM catalog_countries cc WHERE cc.feed_id=c.id AND cc.country IN ("
+                    + ",".join("?" for _ in f["countries"]) + "))")
+        values.extend(f["countries"])
         if f["include_international"]:
             regions = _region_codes(db, f["countries"])
             if regions:
                 selected = (f"({selected} OR (c.feed_international=1 AND EXISTS ("
-                            "SELECT 1 FROM json_each(c.body,'$.feed.regionCodes') WHERE value IN (" +
+                            "SELECT 1 FROM catalog_regions cr WHERE cr.feed_id=c.id AND cr.region IN (" +
                             ",".join("?" for _ in regions) + "))))")
                 values.extend(regions)
         clauses.append(selected)
     elif not f["include_international"]:
         clauses.append("c.feed_international=0")
     if f["q"]:
-        clauses.append("instr(lower(replace(c.name || ' ' || c.id, ' ', '')), lower(?))>0")
-        values.append(f["q"][:200].replace(" ", ""))
+        # Production rows carry a Unicode-aware search key. Directly inserted
+        # legacy rows fall back to the original expression until reindexed.
+        needle = store.search_text(f["q"][:200])
+        clauses.append("(CASE WHEN c.search_name<>'' THEN instr(c.search_name, ?)>0 "
+                       "ELSE instr(lower(replace(c.name || ' ' || c.id, ' ', '')), lower(?))>0 END)")
+        values.extend([needle, f["q"][:200].replace(" ", "")])
     if f["resolution"] != "All":
-        clauses.append("json_extract(COALESCE(d.body,c.body), '$.resolution')=?")
+        clauses.append("COALESCE(json_extract(d.body, '$.resolution'), NULLIF(c.resolution,''), "
+                       "json_extract(c.body, '$.resolution'))=?")
         values.append(f["resolution"])
     if f["scope"] != "All":
-        clauses.append("json_extract(COALESCE(d.body,c.body), '$.scope')=?")
+        clauses.append("COALESCE(json_extract(d.body, '$.scope'), NULLIF(c.scope,''), "
+                       "json_extract(c.body, '$.scope'))=?")
         values.append(f["scope"])
     if f["stream_status"] == "available":
         clauses.append("json_array_length(json_extract(COALESCE(d.body,c.body),'$.streams'))>0")
@@ -356,11 +382,11 @@ def _where(db, filters):
         clauses.append("json_extract(COALESCE(d.body,c.body), '$.streamStatus')=?")
         values.append(f["stream_status"])
     if f["category"] != "All":
-        clauses.append("(json_extract(c.body,'$.category')=? OR EXISTS "
-                       "(SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
-        values.extend([f["category"], f["category"]])
+        clauses.append("(c.category=? OR (c.category='' AND json_extract(c.body,'$.category')=?) "
+                       "OR EXISTS (SELECT 1 FROM json_each(c.body,'$.categories') WHERE value=?))")
+        values.extend([f["category"], f["category"], f["category"]])
     if f["language"] != "All":
-        clauses.append("instr(json_extract(c.body,'$.language'),?)>0")
+        clauses.append("instr(COALESCE(NULLIF(c.language,''), json_extract(c.body,'$.language')),?)>0")
         values.append(f["language"])
     if f["epg_status"] == "mapped":
         # Discovery eligibility is intentionally broader than verified coverage.

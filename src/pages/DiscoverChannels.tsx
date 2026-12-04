@@ -1052,7 +1052,7 @@ export const DiscoverChannels: React.FC = () => {
                             </span>
                           )}
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <EpgStatusIndicator status={ch.epgStatus} />
+                            <EpgStatusIndicator status={ch.epgStatus} classification={ch.epgClassification} />
                             {providerLabel !== 'None' && (
                               <span className="text-xs text-neutral-400 dark:text-neutral-500">
                                 · {providerLabel}

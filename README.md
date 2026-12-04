@@ -4,15 +4,30 @@ Free IPTV EPG Manager 0.1.0 is a self-hosted web application for discovering pub
 
 ## Install with Docker Compose
 
+Requirements: Docker Engine with the Compose plugin, on a Linux host. A
+4-core / 4 GB host is enough for the default settings.
+
 ```sh
 git clone https://github.com/CJNG20u/iptv-manager.git
 cd iptv-manager
+cp .env.example .env
+# Set ADMIN_PASSWORD in .env. Keep the file private.
 docker compose up -d --build
 ```
 
-Open `http://<host>:8080`. The worker starts indexing the official IPTV-org catalogs automatically. Check **Activity Logs** for progress and errors.
+Open `http://<host>:8080`. The worker starts indexing the official IPTV-org
+catalogs automatically. Check **Activity Logs** for progress and errors.
 
-In Dockge, create a stack such as `iptv-manager` and clone the repository into that stack's directory so `compose.yaml`, `Dockerfile`, the frontend and the backend share the same build context. Start the stack from Dockge or run the command above in the stack directory. Docker must already be functional inside the Debian or Proxmox LXC host.
+The management interface and API use HTTP Basic authentication when
+`ADMIN_PASSWORD` is set. Without a password, unauthenticated management
+requests are only accepted from private network addresses. Set a password
+before publishing the port through a reverse proxy.
+
+In Dockge, create a stack such as `iptv-manager` and clone the repository into
+that stack's directory so `compose.yaml`, `Dockerfile`, the frontend and the
+backend share the same build context. Start the stack from Dockge or run the
+command above in the stack directory. Docker must already be functional inside
+the Debian or Proxmox LXC host.
 
 To update, take a database backup and run:
 
@@ -20,6 +35,37 @@ To update, take a database backup and run:
 git pull --ff-only
 docker compose up -d --build
 ```
+
+See [docs/docker.md](docs/docker.md) for the Docker Compose deployment guide,
+[docs/configuration.md](docs/configuration.md) for every environment variable
+and reverse-proxy examples, [docs/upgrade.md](docs/upgrade.md) for upgrade and
+rollback, and [docs/backup-restore.md](docs/backup-restore.md) for backup and
+restore.
+
+## Worldwide compatibility
+
+The catalog is not limited to a default country. Browse all countries or select
+any combination, including regional and international feeds. Search is
+Unicode-aware and accent-insensitive. XMLTV timestamps from any provider offset
+are normalized to UTC, so daylight-saving transitions compare correctly.
+Multiple bulk XMLTV providers can be ordered by priority with automatic
+fallback; user-provided URLs and files are supported. See
+[docs/international-epg.md](docs/international-epg.md) for source setup,
+classification and tested regions.
+
+## Performance
+
+The backend uses indexed country/region associations, precomputed Unicode
+search keys, memoized XMLTV parsing, WAL SQLite, bounded provider downloads and
+bounded stream-probe concurrency. On the synthetic benchmark in
+`scripts/benchmark.py` (20,000 feeds, 381-channel workspace, 72-hour guide),
+the cold workspace state read dropped from 797 ms to 343 ms, Unicode search
+from 23 ms to 13 ms, and XMLTV parsing from 97 ms to 22 ms. See
+[docs/performance.md](docs/performance.md) for the full
+before/after table and methodology, and
+[docs/release-validation.md](docs/release-validation.md) for the upgrade,
+security, international, Docker and rollback validation report. These are
+micro-benchmarks, not guarantees for every provider or host.
 
 ## Architecture
 
@@ -71,17 +117,45 @@ Container recreation preserves both named volumes. Avoid `docker compose down --
 
 ## Security and troubleshooting
 
-- Keep the service on a trusted LAN. Set `ADMIN_PASSWORD` and optionally `ADMIN_USERNAME` in the Compose environment for HTTP Basic authentication on the interface and API. Use HTTPS at a reverse proxy for credentials and tokens on untrusted networks.
-- Keep `PRIVATE_SOURCE_HOSTS` empty unless you intentionally authorize a specific local HTTP source. Set a comma-separated list of exact hostnames if needed. User-supplied URLs are checked on redirects and connected using checked DNS addresses. Link-local, multicast and unspecified addresses are blocked.
+- Set `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_FILE`) before exposing the service. Without it the management API is restricted to private network addresses, but it is still unauthenticated for those clients. Production deployments should set `REQUIRE_ADMIN_PASSWORD=true`; the container will then refuse to start with a missing, short, or well-known password. See [SECURITY.md](SECURITY.md).
+- Keep the service behind HTTPS at a reverse proxy for credentials and tokens on untrusted networks. Caddy and Cloudflare Tunnel work without extra configuration; set `TRUSTED_PROXY_IPS` only for proxies that overwrite `X-Forwarded-For`. See [docs/configuration.md](docs/configuration.md).
+- Writes are rate-limited per client (`RATE_LIMIT_WRITE_PER_MINUTE`, default 600). Request bodies are capped at 20 MiB and XMLTV uploads at 16 MiB. Security headers and same-origin checks are applied to the management UI and API.
+- Keep `PRIVATE_SOURCE_HOSTS` empty unless you intentionally authorize a specific local HTTP source. Set a comma-separated list of exact hostnames if needed. User-supplied URLs are checked on redirects and connected using checked DNS addresses. Link-local, multicast, private and unspecified addresses are blocked unless explicitly allow-listed.
 - A deployment token protects the manager's published files. IPTV players connect directly to the original media origin. Browser previews depend on browser support and origin behavior. Stream probes inspect bounded HLS and MPEG-TS payloads, and unsupported or encrypted media may remain unverified.
 - If a catalog refresh or EPG provider fails, check `docker compose logs worker` and **Activity Logs**. The worker uses backoff and keeps eligible cached schedules. An availability result is a point-in-time observation.
-- Check `docker compose ps` if the UI fails to load. Confirm port 8080 is unused before installation and open it on the LAN firewall if needed.
+- Check `docker compose ps` if the UI fails to load. Confirm port `APP_PORT` (default 8080) is unused before installation and open it on the LAN firewall if needed. See [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Verification
 
-Run `npm ci && npm run lint && npm run build` for the frontend, and `npm run test:frontend` for the programme-selection regression tests. Install `backend/requirements.txt` and `httpx==0.28.1`, then run `python -m unittest discover -s tests -v`. CI also builds and starts the Compose stack.
+Run `npm ci && npm run lint && npm run test:frontend && npm run build` for the
+frontend. Install `backend/requirements.txt` and `httpx==0.28.1`, then run
+`python -m unittest discover -s tests -v` for the backend, migration,
+authentication, international EPG and backup/restore tests. `python
+scripts/benchmark.py` prints reproducible backend timings. CI also builds and
+starts the Compose stack and checks `docker compose config`.
 
 The application targets small LAN deployments. Sustained 500+ channel stream sweeps should use the background worker and are intentionally bounded by the configured probe concurrency and timeout. Discovery totals and “select all matching results” cover every page, and filtered bulk jobs keep running after the browser closes because they are executed by the worker. Some provider adapters offer fewer than seven days. The source grabber is pinned, so refreshing the catalogs does not update the upstream adapter definitions.
+
+## Known limitations
+
+- Not every provider or IPTV stream works. Availability is a point-in-time
+  observation, and some streams are encrypted, geo-blocked or unsupported.
+- Provider metadata can be wrong or incomplete. The application validates
+  XMLTV structure and schedule presence, not editorial accuracy.
+- Some providers publish partial or expired guides. Those are classified
+  honestly and never filled with invented programmes.
+- Standard M3U has no native nested-folder model. Hierarchical group titles
+  require a player that understands `"Country / Category"` groups; entries are
+  never duplicated to simulate folders.
+- The IPTV-org grabber is pinned; adapter updates require a new image build.
+- HTTP Basic authentication requires HTTPS outside a trusted network.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and test commands,
+[SECURITY.md](SECURITY.md) for the vulnerability reporting process and
+hardening checklist, and [CHANGELOG.md](CHANGELOG.md) for release notes. The
+project is released under the [MIT License](LICENSE).
 
 ## Upstream attribution
 

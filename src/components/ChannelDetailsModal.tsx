@@ -180,7 +180,7 @@ export const ChannelDetailsModal: React.FC = () => {
               <div className="mt-2.5 flex flex-wrap items-center gap-3">
                 <StreamStatusIndicator status={channel.streamStatus} />
                 <span className="text-neutral-300 dark:text-neutral-700">·</span>
-                <EpgStatusIndicator status={channel.epgStatus} />
+                <EpgStatusIndicator status={channel.epgStatus} classification={channel.epgClassification} />
                 {channel.epgMatchStatus && (
                   <>
                     <span className="text-neutral-300 dark:text-neutral-700">·</span>

@@ -9,6 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from defusedxml.ElementTree import fromstring
@@ -156,6 +157,7 @@ def wait_for_grabber(process, progress, timeout, cancelled=None):
 def now():
     return datetime.now(timezone.utc)
 
+@lru_cache(maxsize=100_000)
 def xmltv_time(value):
     if not TIMESTAMP.fullmatch(value):
         raise ValueError("Invalid XMLTV timestamp")

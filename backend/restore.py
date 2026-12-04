@@ -28,8 +28,15 @@ def restore(source):
         conn = sqlite3.connect(f"{stage.as_uri()}?mode=ro&immutable=1", uri=True)
         try:
             conn.execute("PRAGMA trusted_schema=OFF")
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-            if tables != TABLES or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            try:
+                tables = {row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table'")}
+                ok = conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            except sqlite3.DatabaseError:
+                tables, ok = set(), False
+            # Older backups may not contain the derived catalog indexes, while
+            # newer ones add tables. The core workspace tables are mandatory.
+            if not TABLES <= tables or not ok:
                 raise ValueError("Invalid IPTV Manager SQLite backup")
         finally:
             conn.close()
@@ -42,6 +49,9 @@ def restore(source):
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        # Run schema migrations while no application process is running.
+        from .store import initialize
+        initialize()
     finally:
         stage.unlink(missing_ok=True)
 

@@ -139,7 +139,7 @@ def records(handle, start=None, *, limit=XML_LIMIT):
     reader = BoundedXML(stream, limit, deadline)
     try:
         for event, node in iterparse(reader, ("start", "end"),
-                                     forbid_dtd=True, forbid_entities=True, forbid_external=True):
+                                     forbid_dtd=False, forbid_entities=True, forbid_external=True):
             if event == "start":
                 depth += 1
                 if depth > 32:

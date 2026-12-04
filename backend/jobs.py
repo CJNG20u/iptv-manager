@@ -774,18 +774,26 @@ def schedule(db):
                     {"id": dep["id"], "scheduled": True}, dep["id"])
 
 
+def recover_interrupted(db):
+    """Recover jobs left running by a stopped worker without losing checkpoints."""
+    recovered = 0
+    for row in db.execute("SELECT body FROM jobs WHERE status='running'").fetchall():
+        job = json.loads(row[0])
+        run_id = (job.get("args") or {}).get("runId")
+        run = get(db, "discovery", run_id) if run_id else None
+        if run and run.get("state") == "paused":
+            update(db, job, status="paused", detail="Recovered paused", completedAt=timestamp())
+        else:
+            update(db, job, status="queued", detail="Recovered after restart", completedAt=None)
+        recovered += 1
+    return recovered
+
+
 def worker():
     initialize()
     Thread(target=bulk_epg.worker, daemon=True, name="bulk-epg").start()
     with database() as db:
-        for row in db.execute("SELECT body FROM jobs WHERE status='running'").fetchall():
-            job = json.loads(row[0])
-            run_id = (job.get("args") or {}).get("runId")
-            run = get(db, "discovery", run_id) if run_id else None
-            if run and run.get("state") == "paused":
-                update(db, job, status="paused", detail="Recovered paused", completedAt=timestamp())
-            else:
-                update(db, job, status="queued", detail="Recovered after restart")
+        recover_interrupted(db)
     while True:
         with database() as db:
             schedule(db)

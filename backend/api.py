@@ -2,6 +2,7 @@ import base64
 import binascii
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -11,7 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import Literal
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -21,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import bulk_epg, discovery, engine, schedules
+from . import bulk_epg, discovery, engine, schedules, security, store
 from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, discovery_signature,
                    discovery_summary, enqueue, pause_discovery, record_probe,
                    resume_discovery, selected_stream, update)
@@ -35,11 +36,47 @@ API = "/api/v1"
 PROBE_SLOTS = BoundedSemaphore(4)
 BULK_TEST_SLOT = BoundedSemaphore(1)
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
+LOG = logging.getLogger(__name__)
+_STATE_CACHE_LOCK = Lock()
+_STATE_CACHE = None
+_STATE_CACHE_SECONDS = 5
+
+
+def state_signature(db):
+    """Cheap invalidation marker for the expensive workspace snapshot."""
+    workspace = discovery._workspace_signature(db)
+    row = db.execute("""
+        SELECT
+          (SELECT COUNT(*) FROM documents WHERE kind='deployment'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='deployment'),
+          (SELECT COALESCE(MAX(json_extract(body,'$.updatedAt')),'') FROM documents
+             WHERE kind='deployment'),
+          (SELECT COUNT(*) FROM documents WHERE kind='settings'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='settings'),
+          (SELECT COUNT(*) FROM documents WHERE kind='epg_verified_alias'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='epg_verified_alias'),
+          (SELECT COALESCE(MAX(json_extract(body,'$.verifiedAt')),'') FROM documents
+             WHERE kind='epg_verified_alias'),
+          (SELECT COUNT(*) FROM catalog)
+    """).fetchone()
+    return (*workspace, *row)
 
 
 @asynccontextmanager
 async def lifespan(_):
+    global _STATE_CACHE
     initialize()
+    _STATE_CACHE = None
+    username, password = security.admin_credentials()
+    policy_error = security.password_policy_error(username, password)
+    if policy_error:
+        raise RuntimeError(policy_error)
+    if password and len(password) < security.password_min_length():
+        LOG.warning("ADMIN_PASSWORD is shorter than %s characters. Use a longer unique "
+                    "password before exposing the service.", security.password_min_length())
+    if not password:
+        LOG.warning("ADMIN_PASSWORD is not set: the management interface accepts "
+                    "unauthenticated requests from private network addresses only.")
     yield
 
 
@@ -49,22 +86,37 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 @app.middleware("http")
 async def protect(request, call_next):
     path = request.url.path
-    if request.method not in {"GET", "HEAD", "OPTIONS"}:
-        origin = request.headers.get("origin")
-        if origin and origin != str(request.base_url).rstrip("/"):
-            return JSONResponse({"detail": "Cross-origin write rejected"}, 403)
+    management = path == "/" or path.startswith(API)
+
+    def finish(response):
+        return security.security_headers(response, request)
+
+    if request.method not in security.SAFE_METHODS and not security.same_origin(request):
+        return finish(JSONResponse({"detail": "Cross-origin write rejected"}, 403))
     if request.method not in {"GET", "HEAD", "OPTIONS", "DELETE"}:
         length = request.headers.get("content-length", "")
         if not length.isdecimal() or int(length) > 20 * 1024 * 1024:
-            return JSONResponse({"detail": "Request size exceeds the limit or is unknown"}, 413)
-    password = os.getenv("ADMIN_PASSWORD")
-    if path.startswith(API + "/epg/sources") and not password:
-        return JSONResponse({"detail": "Set ADMIN_PASSWORD to manage XMLTV sources"}, 403)
-    if password and (path.startswith(API) or path == "/"):
-        credentials = base64.b64encode(f"{os.getenv('ADMIN_USERNAME', 'admin')}:{password}".encode()).decode()
-        if not hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Basic {credentials}".encode()):
-            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="IPTV Manager"'})
-    return await call_next(request)
+            return finish(JSONResponse({"detail": "Request size exceeds the limit or is unknown"}, 413))
+
+    username, password = security.admin_credentials()
+    if management and password:
+        if not security.valid_credentials(request.headers.get("authorization", ""), username, password):
+            return finish(Response(status_code=401,
+                                   headers={"WWW-Authenticate": 'Basic realm="IPTV Manager"'}))
+    elif path.startswith(API + "/epg/sources") and not password:
+        return finish(JSONResponse({"detail": "Set ADMIN_PASSWORD to manage XMLTV sources"}, 403))
+    elif management and not password and security.request_is_public(request) and not security.allow_public_admin():
+        return finish(JSONResponse({
+            "detail": "Set ADMIN_PASSWORD before exposing the management interface to a public network"
+        }, 403))
+
+    if request.method in security.WRITE_METHODS and path.startswith(API):
+        allowed, retry_after = security.write_limiter.allow(security.client_address(request))
+        if not allowed:
+            return finish(JSONResponse({"detail": "Too many write requests. Retry shortly."}, 429,
+                                       headers={"Retry-After": str(max(1, int(retry_after)))}))
+
+    return finish(await call_next(request))
 
 
 @app.exception_handler(ValueError)
@@ -152,18 +204,72 @@ def activity():
 
 @app.get(API + "/state")
 def state(include_activity: bool = True):
+    global _STATE_CACHE
     start = engine.now()
     with database() as db:
         db.execute("BEGIN")
+        cache_key = None
+        if not include_activity:
+            cache_key = (str(store.DATA), state_signature(db),
+                         start.replace(second=0, microsecond=0))
+            with _STATE_CACHE_LOCK:
+                cached = _STATE_CACHE
+            if cached and cached[0] == cache_key and cached[1] > time.monotonic():
+                return cached[2]
         playlists = collect(db, "playlist")
         channels = {}
         channel_assessments = {}
+        channel_cache = {}
+        assessment_cache = {}
+        enriched_cache = {}
+        timeline_cache = {}
+        provider_names = {}
+        classification_cache = {}
         programme_map = {}
         coverage = []
+
+        def load_channel(cid):
+            if cid not in channel_cache:
+                channel_cache[cid] = channel(db, cid)
+            return channel_cache[cid]
+
+        def provider_name(provider):
+            if provider not in provider_names:
+                provider_names[provider] = schedules.provider_name(db, provider)
+            return provider_names[provider]
+
+        def assessment_for(ch, cid, item, mode):
+            config = item.get("epgOverride") or {}
+            # The automatic no-override assessment is identical to the global
+            # channel assessment, so it is reused for every playlist item.
+            key = "global" if mode == "automatic" and not config else (
+                mode, json.dumps(config, sort_keys=True, separators=(",", ":"), default=str))
+            cache_key = (cid, key)
+            if cache_key not in assessment_cache:
+                assessment_cache[cache_key] = (
+                    channel_assessments[cid] if key == "global"
+                    else discovery.assess_epg(db, ch, start, item, mode))
+            return key, assessment_cache[cache_key]
+
+        def enriched_for(ch, cid, key, assessment):
+            cache_key = (cid, key)
+            if cache_key not in enriched_cache:
+                enriched_cache[cache_key] = discovery.with_epg(db, ch, start, assessment)
+            return enriched_cache[cache_key]
+
+        def timeline_for(cid, key, assessment):
+            cache_key = (cid, key)
+            if cache_key not in timeline_cache:
+                name = provider_name(assessment.provider)
+                timeline_cache[cache_key] = [
+                    schedules.programme(cid, assessment.schedule[slot], name)
+                    for slot in sorted(assessment.schedule)]
+            return timeline_cache[cache_key]
+
         for pl in playlists:
             for item in pl["items"]:
                 cid = item["channelId"]
-                ch = channel(db, cid)
+                ch = load_channel(cid)
                 mode = pl.get("epgMatchingMode", "automatic")
                 if not ch:
                     coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
@@ -171,48 +277,53 @@ def state(include_activity: bool = True):
                     continue
                 if cid not in channels:
                     channel_assessments[cid] = discovery.assess_epg(db, ch, start)
-                    channels[cid] = discovery.with_epg(db, ch, start, channel_assessments[cid])
+                    channels[cid] = enriched_for(ch, cid, "global", channel_assessments[cid])
+                key, assessment = assessment_for(ch, cid, item, mode)
                 config = item.get("epgOverride") or ch.get("epgOverride") or {}
-                assessment = (channel_assessments[cid] if mode == "automatic" and not item.get("epgOverride")
-                              else discovery.assess_epg(db, ch, start, item, mode))
                 provider = assessment.provider or config.get("providerId")
-                name = schedules.provider_name(db, provider) or config.get("providerName")
-                timeline = [schedules.programme(cid, assessment.schedule[slot], name)
-                            for slot in sorted(assessment.schedule)]
-                programme_map[item["itemId"]] = timeline
+                name = provider_name(provider) or config.get("providerName")
+                programme_map[item["itemId"]] = timeline_for(cid, key, assessment)
                 if cid not in programme_map:
-                    global_guide = channel_assessments[cid]
-                    global_provider = schedules.provider_name(db, global_guide.provider)
-                    programme_map[cid] = timeline if assessment is global_guide else [
-                        schedules.programme(cid, global_guide.schedule[slot], global_provider)
-                        for slot in sorted(global_guide.schedule)]
+                    programme_map[cid] = timeline_for(cid, "global", channel_assessments[cid])
                 feed = ch.get("feed") or {}
                 country_codes = feed.get("countryCodes") or []
                 country = feed.get("countryCode") or (country_codes[0] if len(country_codes) == 1 else "")
+                classification_key = (cid, key)
+                if classification_key not in classification_cache:
+                    classification_cache[classification_key] = discovery.classification(
+                        assessment.schedule, start, config)
                 coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
-                                     status=assessment.status, countryCode=country, providerId=provider,
+                                     status=assessment.status,
+                                     classification=classification_cache[classification_key],
+                                     countryCode=country, providerId=provider,
                                      providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
                                                                 or config.get("exactXmltvId")),
                                      lastRefresh=assessment.fetched, locked=bool(config.get("locked"))))
         workspace_ids = discovery.workspace_channel_ids(db)
         for cid in sorted(workspace_ids - channels.keys()):
-            ch = channel(db, cid)
+            ch = load_channel(cid)
             if ch:
                 assessment = discovery.assess_epg(db, ch, start)
-                channels[cid] = discovery.with_epg(db, ch, start, assessment)
+                channel_assessments[cid] = assessment
+                channels[cid] = enriched_for(ch, cid, "global", assessment)
                 if (ch.get("epgOverride") or {}).get("approved"):
-                    provider = schedules.provider_name(db, assessment.provider)
-                    programme_map[cid] = [schedules.programme(cid, assessment.schedule[slot], provider)
-                                          for slot in sorted(assessment.schedule)]
+                    programme_map[cid] = timeline_for(cid, "global", assessment)
         catalog_total = db.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
         provider_refresh = db.execute("SELECT MAX(successful) FROM epg_bulk_sources WHERE generation IS NOT NULL").fetchone()[0]
-        return dict(channels=list(channels.values()), playlists=playlists, deployments=collect(db, "deployment"),
-                    settings={**(get(db, "settings", "user") or {}),
-                              "authEnabled": bool(os.getenv("ADMIN_PASSWORD")),
-                              "authUsername": os.getenv("ADMIN_USERNAME", "admin")},
-                    programmesByChannel=programme_map, epgCoverage=coverage, lastBulkEpgRefresh=provider_refresh,
-                    catalog=get(db, "settings", "catalog"), catalogTotal=catalog_total,
-                    **(activity_snapshot(db) if include_activity else {}))
+        auth_username, auth_password = security.admin_credentials()
+        response = dict(channels=list(channels.values()), playlists=playlists,
+                        deployments=collect(db, "deployment"),
+                        settings={**(get(db, "settings", "user") or {}),
+                                  "authEnabled": bool(auth_password),
+                                  "authUsername": auth_username},
+                        programmesByChannel=programme_map, epgCoverage=coverage,
+                        lastBulkEpgRefresh=provider_refresh,
+                        catalog=get(db, "settings", "catalog"), catalogTotal=catalog_total,
+                        **(activity_snapshot(db) if include_activity else {}))
+        if cache_key:
+            with _STATE_CACHE_LOCK:
+                _STATE_CACHE = (cache_key, time.monotonic() + _STATE_CACHE_SECONDS, response)
+        return response
 
 
 def catalog_query(db, countries="", q="", category="All", language="All", scope="All",
@@ -340,6 +451,8 @@ def backup():
             copy = sqlite3.connect(target)
             try:
                 source.backup(copy)
+                if copy.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError("Backup snapshot failed its integrity check")
             finally:
                 copy.close()
     except Exception:
@@ -649,6 +762,8 @@ def custom_epg(cid: str, value: dict):
             payload = base64.b64decode(value["file"], validate=True)
         except (ValueError, binascii.Error):
             raise HTTPException(422, "Invalid XMLTV upload") from None
+        if len(payload) > 16 * 1024 * 1024:
+            raise HTTPException(413, "XMLTV upload exceeds 16 MiB")
         url = "upload:" + schedules.identity("upload", key, feed, base64.b64encode(payload[:64]).decode() + uuid4().hex)
     elif not isinstance(url, str) or not url.startswith(("https://", "http://")):
         raise HTTPException(422, "Provide an HTTP or HTTPS XMLTV URL")

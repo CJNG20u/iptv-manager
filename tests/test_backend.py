@@ -405,6 +405,7 @@ class ApiTests(unittest.TestCase):
                 ch["id"], ch["countryCode"], ch["name"],
                 ",".join(ch["feed"].get("countryCodes", [])),
                 int(ch["feed"].get("isInternational", False)), mapped, __import__("json").dumps(ch)))
+            store.index_catalog_row(db, ch)
         return ch
 
     def discovery_fixture(self, count=120, mapped=100):

@@ -1152,6 +1152,7 @@ export const Playlists: React.FC = () => {
                                   ? 'partial'
                                   : 'verified'
                               }
+                              classification={ch.epgClassification}
                               compact
                             />
                           </div>
