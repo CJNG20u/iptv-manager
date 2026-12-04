@@ -6,7 +6,7 @@ import {
   MinusCircle,
   XCircle,
 } from 'lucide-react';
-import { Channel, EpgMatchStatus, EpgStatus, StreamStatus } from '../types/iptv';
+import { Channel, EpgClassification, EpgMatchStatus, EpgStatus, StreamStatus } from '../types/iptv';
 import { MATCH_STATUS_META } from '../services/smartEpgMatcher';
 
 /**
@@ -88,8 +88,17 @@ export const StreamStatusIndicator: React.FC<{
 
 export const EpgStatusIndicator: React.FC<{
   status: EpgStatus;
+  classification?: EpgClassification;
   compact?: boolean;
-}> = ({ status, compact = false }) => {
+}> = ({ status, classification, compact = false }) => {
+  if (classification === 'expired' && status !== 'verified') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
+        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+        <span>EPG expired</span>
+      </span>
+    );
+  }
   if (status === 'verified') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">

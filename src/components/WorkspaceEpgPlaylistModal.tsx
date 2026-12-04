@@ -497,7 +497,7 @@ const EpgRow: React.FC<{
       </td>
       <td className="px-3 py-2 whitespace-nowrap">{channel.countryFlag} {channel.countryName}</td>
       <td className="px-3 py-2 whitespace-nowrap">{channel.category}</td>
-      <td className="px-3 py-2 whitespace-nowrap"><EpgStatusIndicator status={channel.epgStatus} compact /></td>
+      <td className="px-3 py-2 whitespace-nowrap"><EpgStatusIndicator status={channel.epgStatus} classification={channel.epgClassification} compact /></td>
       <td className="px-3 py-2 whitespace-nowrap max-w-40 truncate" title={provider}>{provider}</td>
       <td className="px-3 py-2 whitespace-nowrap"><StreamStatusIndicator status={channel.streamStatus} compact /></td>
       <td className="px-3 py-2 whitespace-nowrap text-neutral-500">

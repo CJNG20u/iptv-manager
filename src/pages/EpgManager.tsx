@@ -709,7 +709,7 @@ export const EpgManager: React.FC = () => {
                     EPG Mapping — {mappingChannel.name}
                   </h3>
                   <div className="mt-0.5 flex items-center gap-2 text-xs">
-                    <EpgStatusIndicator status={mappingChannel.epgStatus} />
+                    <EpgStatusIndicator status={mappingChannel.epgStatus} classification={mappingChannel.epgClassification} />
                     <span className="text-neutral-400">·</span>
                     <span className="text-neutral-500">{mappingChannel.feed.regionLabel}</span>
                   </div>

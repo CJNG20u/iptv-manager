@@ -75,7 +75,7 @@ export function EpgCoverageDashboard() {
                       <tr key={`${row.playlistId}:${row.itemId}`}>
                         <td className="px-2 py-2">{channel?.name ?? row.channelId}</td>
                         <td className="px-2 py-2">{playlistNames.get(row.playlistId) ?? row.playlistId}</td>
-                        <td className="px-2 py-2"><EpgStatusIndicator status={row.status} compact /></td>
+                        <td className="px-2 py-2"><EpgStatusIndicator status={row.status} classification={row.classification} compact /></td>
                         <td className="px-2 py-2">{row.providerName || '—'}</td>
                         <td className="px-2 py-2 font-mono">{row.xmltvId || '—'}</td>
                         <td className="px-2 py-2 whitespace-nowrap">
