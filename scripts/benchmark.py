@@ -29,7 +29,10 @@ CATEGORIES = ["News", "Sports", "Movies", "Kids", "Documentary"]
 def build(directory, channels=20000):
     store.DATA = Path(directory)
     store.initialize()
-    rows, docs = [], {}
+    with store.database() as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(catalog)")}
+    full = "search_name" in columns
+    rows, docs, country_rows = [], {}, []
     for index in range(channels):
         country = COUNTRIES[index % len(COUNTRIES)]
         category = CATEGORIES[index % len(CATEGORIES)]
@@ -41,12 +44,24 @@ def build(directory, channels=20000):
             feedCountry={"code": country, "name": country},
             feedCountryCodes=[country], feed="SD", category=category,
             language="eng", scope="national")
-        rows.append((feed, country, ch["name"], country, 0, 1, json.dumps(ch)))
+        if full:
+            rows.append((feed, country, ch["name"], country, 0, 1, json.dumps(ch),
+                         store.search_text(ch["name"], feed), ch["category"],
+                         ch["language"], ch["scope"], ch["resolution"]))
+            country_rows.append((feed, country))
+        else:
+            rows.append((feed, country, ch["name"], country, 0, 1, json.dumps(ch)))
         if index < 400:
             docs[feed] = ch
     with store.database() as db:
-        db.executemany("INSERT INTO catalog(id,country,name,feed_countries,feed_international,epg_mapped,body) "
-                       "VALUES (?,?,?,?,?,?,?)", rows)
+        if full:
+            db.executemany("INSERT INTO catalog(id,country,name,feed_countries,feed_international,"
+                           "epg_mapped,body,search_name,category,language,scope,resolution) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            db.executemany("INSERT OR IGNORE INTO catalog_countries VALUES (?,?)", country_rows)
+        else:
+            db.executemany("INSERT INTO catalog(id,country,name,feed_countries,feed_international,"
+                           "epg_mapped,body) VALUES (?,?,?,?,?,?,?)", rows)
         for feed, ch in docs.items():
             store.put(db, "channel", ch)
         store.put(db, "playlist", {"id": "bench", "name": "Bench", "updatedAt": engine.now().isoformat(),
@@ -107,9 +122,14 @@ def main():
                       lambda: discovery.ids(db, {"countries": ["US", "MX", "GB", "DE", "FR"]}))
             from httpx import ASGITransport, AsyncClient
 
+            from backend import api as api_module
             from backend.api import app
 
             def state():
+                # Measure a cold projection, not the short-lived response cache.
+                if hasattr(api_module, "_STATE_CACHE"):
+                    api_module._STATE_CACHE = None
+
                 async def call():
                     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
                         response = await client.get("/api/v1/state?include_activity=false")

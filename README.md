@@ -59,10 +59,13 @@ The backend uses indexed country/region associations, precomputed Unicode
 search keys, memoized XMLTV parsing, WAL SQLite, bounded provider downloads and
 bounded stream-probe concurrency. On the synthetic benchmark in
 `scripts/benchmark.py` (20,000 feeds, 381-channel workspace, 72-hour guide),
-the workspace state read dropped from 798 ms to 351 ms and XMLTV parsing from
-97 ms to 22 ms. See [docs/performance.md](docs/performance.md) for the full
-before/after table and methodology. These are micro-benchmarks, not guarantees
-for every provider or host.
+the cold workspace state read dropped from 797 ms to 343 ms, Unicode search
+from 23 ms to 13 ms, and XMLTV parsing from 97 ms to 22 ms. See
+[docs/performance.md](docs/performance.md) for the full
+before/after table and methodology, and
+[docs/release-validation.md](docs/release-validation.md) for the upgrade,
+security, international, Docker and rollback validation report. These are
+micro-benchmarks, not guarantees for every provider or host.
 
 ## Architecture
 
@@ -114,7 +117,7 @@ Container recreation preserves both named volumes. Avoid `docker compose down --
 
 ## Security and troubleshooting
 
-- Set `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_FILE`) before exposing the service. Without it the management API is restricted to private network addresses, but it is still unauthenticated for those clients. See [SECURITY.md](SECURITY.md).
+- Set `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_FILE`) before exposing the service. Without it the management API is restricted to private network addresses, but it is still unauthenticated for those clients. Production deployments should set `REQUIRE_ADMIN_PASSWORD=true`; the container will then refuse to start with a missing, short, or well-known password. See [SECURITY.md](SECURITY.md).
 - Keep the service behind HTTPS at a reverse proxy for credentials and tokens on untrusted networks. Caddy and Cloudflare Tunnel work without extra configuration; set `TRUSTED_PROXY_IPS` only for proxies that overwrite `X-Forwarded-For`. See [docs/configuration.md](docs/configuration.md).
 - Writes are rate-limited per client (`RATE_LIMIT_WRITE_PER_MINUTE`, default 600). Request bodies are capped at 20 MiB and XMLTV uploads at 16 MiB. Security headers and same-origin checks are applied to the management UI and API.
 - Keep `PRIVATE_SOURCE_HOSTS` empty unless you intentionally authorize a specific local HTTP source. Set a comma-separated list of exact hostnames if needed. User-supplied URLs are checked on redirects and connected using checked DNS addresses. Link-local, multicast, private and unspecified addresses are blocked unless explicitly allow-listed.
