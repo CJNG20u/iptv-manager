@@ -100,6 +100,7 @@ def security_headers(response, request):
     headers.setdefault("Referrer-Policy", "no-referrer")
     headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    headers.setdefault("X-Robots-Tag", "noindex, nofollow")
     headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
     forwarded = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().casefold()
     if request.url.scheme == "https" or forwarded == "https":
@@ -135,8 +136,10 @@ class RateLimiter:
                 return False, max(1.0, bucket[0] + self.window - now)
             bucket.append(now)
             if len(self.hits) > 4096:
-                for stale in [name for name, values in self.hits.items() if not values]:
-                    del self.hits[stale]
+                stale = [name for name, values in self.hits.items()
+                         if not values or values[-1] <= now - self.window]
+                for name in stale:
+                    del self.hits[name]
             return True, 0.0
 
     def reset(self):
