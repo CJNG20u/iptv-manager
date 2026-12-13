@@ -172,6 +172,7 @@ interface AppContextValue {
   runBulkStreamValidation: (channelIds: string[], label?: string, filters?: Record<string, unknown>) => string;
   runStreamRevalidation: (channelIds: string[], label?: string) => string;
   runFindMissingEpgJob: (channelIds?: string[], label?: string, filters?: Record<string, unknown>) => string;
+  runEpgAudit: (channelIds?: string[]) => string;
   runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>, label?: string, batchSize?: number, exhaustive?: boolean) => string;
   runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[], batchSize?: number, exhaustive?: boolean) => string;
   pauseDiscovery: (runId: string) => void;
@@ -654,7 +655,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       providerChannelName: s.providerChannelName, providerChannelId: s.providerChannelId, exactXmltvId: s.exactXmltvId,
       customXmltvUrl: s.customXmltvUrl ?? null, regionalFeed: s.regionalFeed, timezone: s.timezone,
       timezoneOffsetHours: s.timezoneOffsetHours, matchStatus: s.matchStatus, identityConfidence: s.identityConfidence,
-      approved: true, removed: false,
+      approved: true, removed: false, userVerified: true,
       ...(lock === undefined ? {} : { locked: lock }),
       ...(fallbackProviderIds ? { fallbackProviderIds } : {}),
     } });
@@ -708,10 +709,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     addChannelEpgProviders: (cid, _providers) => { void findChannelEpg(cid); },
     applySmartEpgMapping, updateSmartEpgConfig,
-    removeSmartEpgMapping: target => updateSmartEpgConfig({ ...target, patch: { removed: true, approved: false } }),
+    removeSmartEpgMapping: target => updateSmartEpgConfig({ ...target, patch: {
+      removed: true, approved: false, userVerified: false,
+    } }),
     resetToAutoSmartEpgMapping: target => updateSmartEpgConfig({ ...target, patch: {
-      removed: false, locked: false, approved: false, selectedSuggestionId: null, customXmltvUrl: null,
-      fallbackProviderIds: [],
+      removed: false, locked: false, approved: false, userVerified: false,
+      selectedSuggestionId: null, customXmltvUrl: null, fallbackProviderIds: [],
     } }),
     runPlaylistSmartEpgBulkAction: (id, action) => {
       const pl = server.playlists.find(p => p.id === id);
@@ -735,6 +738,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'stream_revalidation', title, { ids, force: true }),
     runFindMissingEpgJob: (ids = channels.map(c => c.id), title = 'Retrieve EPG', filters) => startJob(
       'epg_retrieval', title, filters ? { ids, filters } : { ids }),
+    runEpgAudit: ids => startJob('epg_audit', 'EPG accuracy audit', { ids: ids ?? [] }),
     runDiscoverChannelsWithEpgJob: (countries, category, filters, label = 'Find channels with EPG',
                                      batchSize = 50, exhaustive = false) => startJob(
       'channel_discovery', label, { filters, batchSize, exhaustive }),

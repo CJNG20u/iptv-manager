@@ -6,7 +6,9 @@ import {
   MinusCircle,
   XCircle,
 } from 'lucide-react';
-import { Channel, EpgClassification, EpgMatchStatus, EpgStatus, StreamStatus } from '../types/iptv';
+import {
+  Channel, EpgClassification, EpgConfidence, EpgMatchStatus, EpgStatus, StreamStatus,
+} from '../types/iptv';
 import { MATCH_STATUS_META } from '../services/smartEpgMatcher';
 
 /**
@@ -151,6 +153,36 @@ export const EpgStatusIndicator: React.FC<{
     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
       <HelpCircle className="w-3.5 h-3.5 shrink-0" />
       <span>Not tested</span>
+    </span>
+  );
+};
+
+const EPG_CONFIDENCE_META: Record<EpgConfidence, { label: string; className: string }> = {
+  high: { label: 'High confidence', className: 'text-emerald-700 dark:text-emerald-400' },
+  medium: { label: 'Medium confidence', className: 'text-sky-700 dark:text-sky-400' },
+  low: { label: 'Low confidence', className: 'text-amber-700 dark:text-amber-400' },
+  unverified: { label: 'EPG unverified', className: 'text-neutral-500 dark:text-neutral-400' },
+};
+
+export const EpgConfidenceIndicator: React.FC<{
+  confidence?: EpgConfidence;
+  potentialMismatch?: boolean;
+  userVerified?: boolean;
+  compact?: boolean;
+}> = ({ confidence, potentialMismatch = false, userVerified = false, compact = false }) => {
+  if (!confidence) return null;
+  const meta = EPG_CONFIDENCE_META[confidence];
+  const Icon = potentialMismatch ? AlertTriangle
+    : confidence === 'high' ? CheckCircle2 : confidence === 'unverified' ? HelpCircle : AlertTriangle;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 font-medium whitespace-nowrap ${
+        compact ? 'text-[11px]' : 'text-xs'
+      } ${potentialMismatch ? 'text-rose-700 dark:text-rose-400' : meta.className}`}
+      title={potentialMismatch ? 'EPG mapping has review warnings' : meta.label}
+    >
+      <Icon className={compact ? 'w-3 h-3 shrink-0' : 'w-3.5 h-3.5 shrink-0'} />
+      <span>{potentialMismatch ? 'Potential mismatch' : userVerified ? 'User verified' : meta.label}</span>
     </span>
   );
 };

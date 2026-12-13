@@ -52,6 +52,18 @@ export const ALL_CATEGORIES: ChannelCategory[] = [
 export type StreamStatus = 'verified' | 'unavailable' | 'not_tested' | 'reachable' | 'timeout' | 'unsupported' | 'authentication_required';
 export type EpgStatus = 'verified' | 'potential' | 'partial' | 'missing' | 'not_tested';
 export type EpgClassification = 'verified' | 'partial' | 'missing' | 'expired';
+export type EpgConfidence = 'high' | 'medium' | 'low' | 'unverified';
+export type EpgAgreement = 'agreed' | 'conflict' | 'partial' | 'duplicate' | 'single' | 'insufficient';
+
+export interface EpgConfidenceEvidence {
+  code: string;
+  label: string;
+  detail: string;
+}
+
+export interface EpgMismatchWarning extends EpgConfidenceEvidence {
+  severity: 'info' | 'warning' | 'critical';
+}
 export type StreamResolution = '4K' | '1080p' | '720p' | '576i' | '480p' | 'Unknown';
 export type ChannelScope = 'national' | 'local' | 'unknown';
 
@@ -123,6 +135,7 @@ export interface ChannelEpgMappingConfig {
   locked: boolean;
   approved: boolean;
   removed: boolean;
+  userVerified?: boolean;
   matchStatus: EpgMatchStatus;
   identityConfidence: number;
   scheduleAvailable: boolean;
@@ -242,6 +255,15 @@ export interface Channel {
   streamStatus: StreamStatus;
   epgStatus: EpgStatus;
   epgClassification?: EpgClassification;
+  epgConfidence?: EpgConfidence;
+  epgConfidenceScore?: number;
+  epgConfidenceEvidence?: EpgConfidenceEvidence[];
+  epgMismatchWarnings?: EpgMismatchWarning[];
+  epgPotentialMismatch?: boolean;
+  epgAgreement?: EpgAgreement;
+  epgIndependentSources?: number;
+  epgUserVerified?: boolean;
+  epgAuditedAt?: string;
   epgVerificationReason?: string | null;
   selectedStreamId: string;
   streams: StreamSource[];
@@ -433,6 +455,7 @@ export type JobType =
   | 'stream_revalidation'
   | 'find_working_channels'
   | 'epg_retrieval'
+  | 'epg_audit'
   | 'deployment_refresh'
   | 'playlist_validation'
   | 'smart_epg_matching';
@@ -510,6 +533,9 @@ export interface PlaylistEpgCoverage {
   providerId?: string | null;
   providerName?: string | null;
   xmltvId?: string | null;
+  confidence?: EpgConfidence;
+  potentialMismatch?: boolean;
+  userVerified?: boolean;
   lastRefresh?: string | null;
   locked: boolean;
 }
@@ -581,6 +607,8 @@ export interface AppSettings {
   streamRevalidateUnstableHours: number;
   streamFailedBackoffMinutes: number;
   streamFailedBackoffMaxHours: number;
+  epgAuditEnabled?: boolean;
+  epgAuditIntervalHours?: number;
   includeInternationalFeeds: boolean;
   epgMatchingMode: EpgMatchingMode;
   authEnabled: boolean;

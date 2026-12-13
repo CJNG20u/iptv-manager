@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — EPG accuracy and verification
+
+- Added evidence-based EPG confidence classifications (high, medium, low,
+  unverified), separate from guide coverage and distinct from measured accuracy.
+- Added mismatch warnings for conflicting metadata, country/language/feed-variant
+  conflicts, weak names, incomplete windows and independently conflicting
+  schedules. Cross-border schedules are downgraded when programmes agree.
+- Added cached cross-provider agreement checks, duplicate-upstream detection and
+  timezone-normalized programme comparison without new downloads or dependencies.
+- Added manual and optional scheduled EPG accuracy audits using the existing job
+  queue, progress, cancellation, deduplication and provider caches.
+- Extended channel details, Smart EPG Matching, and Playlist EPG Coverage with
+  confidence evidence, warnings, User Verified state and confidence/mismatch
+  filters. Audits are additive and never alter mappings, channels, releases or
+  Self-Healing decisions.
+
 ## Unreleased — Self-Healing Playlist Publishing
 
 - Added optional per-deployment Self-Healing with Stream only, Stream + EPG and

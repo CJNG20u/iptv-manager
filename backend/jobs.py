@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from threading import Thread
 
-from . import bulk_epg, cancellation, catalog, discovery, engine, reliability, schedules, self_healing
+from . import (bulk_epg, cancellation, catalog, discovery, engine, epg_verification,
+               reliability, schedules, self_healing)
 from .cancellation import JobCancelled as Cancelled
 from .playlist_folders import catalog_country_names, ordered_items
 from .playlist import render
@@ -24,7 +25,7 @@ class Paused(Exception):
 
 
 SEARCH_JOB_TYPES = {"channel_discovery", "epg_retrieval", "smart_epg_matching",
-                    "stream_validation", "stream_revalidation",
+                    "stream_validation", "stream_revalidation", "epg_audit",
                     "find_working_channels", "catalog_refresh"}
 FAILED_STREAM_STATUSES = discovery.FAILED_STREAMS
 MAX_REVALIDATION_CHANNELS = 500
@@ -1041,10 +1042,39 @@ def resolve_ids(db, args):
     return []
 
 
+def run_epg_audit(job):
+    start = engine.now()
+    cancelled = job_cancelled(job["id"])
+    cancellation.check(cancelled)
+    with database() as db:
+        ids = job["args"].get("ids") or sorted(discovery.workspace_channel_ids(db))
+    counts = defaultdict(int)
+    audited = 0
+    for index, cid in enumerate(ids):
+        cancellation.check(cancelled)
+        with database() as db:
+            ch = channel(db, cid)
+            if not ch:
+                continue
+            result = epg_verification.audit_channel(db, ch, start)
+            result["id"] = cid
+            put(db, "epg_audit", result)
+        audited += 1
+        counts[result["epgConfidence"]] += 1
+        if result.get("epgPotentialMismatch"):
+            counts["mismatch"] += 1
+        progress(job, f"Audited EPG mapping for {ch.get('name') or cid}", index + 1, len(ids))
+    return (f"EPG audit completed for {audited} channels: "
+            f"{counts['high']} high, {counts['medium']} medium, {counts['low']} low, "
+            f"{counts['unverified']} unverified, {counts['mismatch']} potential mismatch")
+
+
 def execute(job):
     args = job["args"]
     kind = job["type"]
     cancelled = job_cancelled(job["id"])
+    if kind == "epg_audit":
+        return run_epg_audit(job)
     if kind == "catalog_refresh":
         return f"Indexed {catalog.refresh(cancelled=cancelled)} feeds"
     if args.get("runId") and kind in {"find_working_channels", "channel_discovery"}:
@@ -1141,6 +1171,15 @@ def schedule(db):
                 and not any(job["relatedId"] == dep["id"] for job in pending)):
             enqueue(db, "deployment_refresh", "Scheduled playlist refresh",
                     {"id": dep["id"], "scheduled": True}, dep["id"])
+    preferences = get(db, "settings", "user") or {}
+    if preferences.get("epgAuditEnabled") is True:
+        interval = max(1, min(168, int(preferences.get("epgAuditIntervalHours", 24))))
+        last_audit = db.execute(
+            "SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='epg_audit'").fetchone()[0]
+        due = engine.now() - timedelta(hours=interval)
+        if (not last_audit or last_audit < due.isoformat()) and not any(
+                job["type"] == "epg_audit" for job in pending):
+            enqueue(db, "epg_audit", "Scheduled EPG accuracy audit", {"ids": []})
     if (not any(job["type"] == "stream_revalidation" for job in pending)
             and not revalidation_backoff_active(db)
             and due_stream_channel_ids(db, limit=1)):

@@ -5,7 +5,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from . import bulk_epg, engine, reliability, schedules, store
+from . import bulk_epg, engine, epg_verification, reliability, schedules, store
 from .store import channel, collect, get
 
 EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
@@ -154,8 +154,15 @@ def workspace_epg_channel(db, ch, assessment):
                if provider and key else None)
     provider_name = schedules.provider_name(db, provider)
     stream_reliability = reliability.summary(ch)
+    audit = epg_verification.audit_for(db, ch["id"])
+    if not epg_verification.compatible(audit, ch, provider, key):
+        audit = None
+    verification = audit or epg_verification.assess(
+        db, ch, start, provider, key, assessment.schedule, assessment.fetched, config,
+        compare=False)
     return {
         **ch,
+        **epg_verification.fields(verification),
         "streamReliability": stream_reliability,
         "bestStreamId": stream_reliability["bestStreamId"],
         "epgStatus": assessment.status,
@@ -265,6 +272,14 @@ def classification(schedule, start, config=None, days=3):
     return "missing"
 
 
+def epg_audit_map(db):
+    return epg_verification.audit_map(db)
+
+
+def epg_audit_for(db, channel_id):
+    return epg_verification.audit_for(db, channel_id)
+
+
 def assess_epg(db, ch, start, item=None, mode="automatic", *, consider_potential=True):
     item = item or {}
     config = item.get("epgOverride") or ch.get("epgOverride") or {}
@@ -278,11 +293,15 @@ def assess_epg(db, ch, start, item=None, mode="automatic", *, consider_potential
     return EpgAssessment(status, schedule, provider, fetched, key)
 
 
-def with_epg(db, ch, start, assessment=None):
+def with_epg(db, ch, start, assessment=None, audit=None):
     feed = feed_id(ch)
     status, schedule, provider, fetched, key = assessment or assess_epg(db, ch, start)
     hours = coverage_hours(schedule)
     config = ch.get("epgOverride") or {}
+    if not epg_verification.compatible(audit, ch, provider, key):
+        audit = None
+    verification = audit or epg_verification.assess(
+        db, ch, start, provider, key, schedule, fetched, config, compare=False)
     full_id = schedules.identity(provider, key, feed, config.get("customXmltvUrl", "") if provider == "custom" else "") if provider and key else None
     provider_name = schedules.provider_name(db, provider)
     programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider_name, start)
@@ -294,7 +313,8 @@ def with_epg(db, ch, start, assessment=None):
                   "A possible EPG mapping exists, but no usable programmes were verified."
                   if status == "potential" else "No usable EPG source is mapped to this feed.")
     reliability_summary = reliability.summary(ch)
-    return {**ch, "epgStatus": status, "epgClassification": classification(schedule, start, config),
+    return {**ch, **epg_verification.fields(verification),
+            "epgStatus": status, "epgClassification": classification(schedule, start, config),
             "streamReliability": reliability_summary,
             "bestStreamId": reliability_summary["bestStreamId"],
             "epgVerificationReason": reason, "potentialEpg": status == "potential", "xmltvChannelId": feed,

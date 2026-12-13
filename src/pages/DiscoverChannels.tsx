@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   ChannelLogo,
+  EpgConfidenceIndicator,
   EpgStatusIndicator,
   MatchStatusIndicator,
   ReliabilityIndicator,
@@ -1061,6 +1062,12 @@ export const DiscoverChannels: React.FC = () => {
                           )}
                           <div className="flex flex-wrap items-center gap-1.5">
                             <EpgStatusIndicator status={ch.epgStatus} classification={ch.epgClassification} />
+                            <EpgConfidenceIndicator
+                              confidence={ch.epgConfidence}
+                              potentialMismatch={ch.epgPotentialMismatch}
+                              userVerified={ch.epgUserVerified}
+                              compact
+                            />
                             {providerLabel !== 'None' && (
                               <span className="text-xs text-neutral-400 dark:text-neutral-500">
                                 · {providerLabel}
@@ -1279,7 +1286,15 @@ export const DiscoverChannels: React.FC = () => {
                         </span>
                       )}
                     </div>
-                    <EpgStatusIndicator status={ch.epgStatus} />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <EpgStatusIndicator status={ch.epgStatus} />
+                      <EpgConfidenceIndicator
+                        confidence={ch.epgConfidence}
+                        potentialMismatch={ch.epgPotentialMismatch}
+                        userVerified={ch.epgUserVerified}
+                        compact
+                      />
+                    </div>
                   </div>
                   {ch.epgMatchStatus && (
                     <div className="mt-2 flex items-center justify-between gap-2 text-xs">

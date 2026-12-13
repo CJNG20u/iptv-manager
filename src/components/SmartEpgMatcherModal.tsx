@@ -25,6 +25,7 @@ import {
 import { EpgMatchSuggestion } from '../types/iptv';
 import {
   ChannelLogo,
+  EpgConfidenceIndicator,
   MatchStatusIndicator,
   formatClockTime,
   formatRelativeTime,
@@ -289,6 +290,11 @@ export const SmartEpgMatcherModal: React.FC = () => {
                 </h2>
                 <span className="text-neutral-300 dark:text-neutral-700">·</span>
                 <MatchStatusIndicator status={currentConfig.matchStatus} />
+                <EpgConfidenceIndicator
+                  confidence={channel.epgConfidence}
+                  potentialMismatch={channel.epgPotentialMismatch}
+                  userVerified={channel.epgUserVerified || currentConfig.locked}
+                />
                 {currentConfig.locked && (
                   <>
                     <span className="text-neutral-300 dark:text-neutral-700">·</span>
@@ -346,11 +352,15 @@ export const SmartEpgMatcherModal: React.FC = () => {
             </div>
             <div>
               <span className="text-neutral-500 dark:text-neutral-400 block">
-                Identity Confidence
+                Mapping Confidence
               </span>
-              <span className="font-mono tabular-nums font-bold text-neutral-900 dark:text-neutral-100">
-                {currentConfig.identityConfidence}%
-                <span className="font-sans font-normal text-neutral-500 ml-1">
+              <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                <EpgConfidenceIndicator
+                  confidence={channel.epgConfidence}
+                  potentialMismatch={channel.epgPotentialMismatch}
+                  userVerified={channel.epgUserVerified || currentConfig.locked}
+                />
+                <span className="font-normal text-neutral-500 ml-1">
                   ({currentConfig.approved ? 'Approved' : 'Needs review'})
                 </span>
               </span>
@@ -632,10 +642,10 @@ export const SmartEpgMatcherModal: React.FC = () => {
                           </div>
                           <div>
                             <span className="text-neutral-400 dark:text-neutral-500 block">
-                              Identity Confidence
+                              Match evidence
                             </span>
-                            <span className="font-mono tabular-nums font-semibold text-neutral-900 dark:text-neutral-100">
-                              {sug.identityConfidence}%
+                            <span className="font-semibold capitalize text-neutral-900 dark:text-neutral-100">
+                              {sug.matchStatus.replaceAll('_', ' ')}
                             </span>
                           </div>
                           <div>
@@ -809,8 +819,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
                             </p>
                             <div className="mt-1.5 flex items-center gap-2">
                               <MatchStatusIndicator status={src.matchStatus} />
-                              <span className="text-xs font-mono text-neutral-500">
-                                · {src.identityConfidence}% confidence
+                              <span className="text-xs text-neutral-500">
+                                · Evidence shown in suggestions
                               </span>
                             </div>
                           </div>
@@ -905,9 +915,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
                           </span>
                           <MatchStatusIndicator status={res.matchStatus} />
                         </div>
-                        <p className="text-[11px] font-mono text-neutral-500 mt-1">
+                        <p className="text-[11px] text-neutral-500 mt-1">
                           {res.exactXmltvId} · {res.countryFlag} {res.regionalFeed} ·{' '}
-                          {res.identityConfidence}% confidence ·{' '}
                           {res.scheduleAvailable ? `${res.scheduleCoverageHours}h guide` : 'No schedule'}
                         </p>
                       </div>

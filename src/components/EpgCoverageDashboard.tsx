@@ -2,13 +2,16 @@ import { useMemo, useState } from 'react';
 import { CalendarRange, ExternalLink, LockKeyhole } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { coverageStats, filterCoverage, type CoverageFilter } from '../services/epgCoverage';
-import { EpgStatusIndicator } from './ChannelVisuals';
+import { EpgConfidenceIndicator, EpgStatusIndicator } from './ChannelVisuals';
 
 const PAGE_SIZE = 25;
 const CONTROL = 'rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] disabled:opacity-50';
 
 export function EpgCoverageDashboard() {
-  const { epgCoverage, lastBulkEpgRefresh, channelMap, playlists, stateReady, openSmartEpgMatcher } = useApp();
+  const {
+    epgCoverage, lastBulkEpgRefresh, channelMap, playlists, stateReady,
+    openSmartEpgMatcher, runEpgAudit,
+  } = useApp();
   const [filter, setFilter] = useState<CoverageFilter>({ type: 'all' });
   const [page, setPage] = useState(0);
   const stats = useMemo(() => coverageStats(epgCoverage), [epgCoverage]);
@@ -33,11 +36,14 @@ export function EpgCoverageDashboard() {
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="status-chip status-chip-success">{stats.verified} verified</span>
           <span className="status-chip status-chip-warning">{stats.partial} partial</span>
           <span className="status-chip status-chip-danger">{stats.missing} missing</span>
           <span className="status-chip status-chip-info">{stats.percent}% coverage</span>
+          <button className={CONTROL} onClick={() => runEpgAudit()}>
+            Audit EPG accuracy
+          </button>
         </div>
       </div>
 
@@ -59,6 +65,28 @@ export function EpgCoverageDashboard() {
               </button>
             ))}
             <span className="badge-soft"><span className="h-1.5 w-1.5 rounded-full bg-[var(--success)]" />{stats.percent}% verified</span>
+          </div>
+
+          <div className="flex flex-wrap gap-2" role="group" aria-label="EPG confidence filters">
+            {([
+              ['high', 'High'],
+              ['medium', 'Medium'],
+              ['low', 'Low'],
+              ['unverified', 'Unverified'],
+            ] as const).map(([value, label]) => (
+              <button key={value} className={CONTROL}
+                aria-pressed={filter.type === 'confidence' && filter.value === value}
+                onClick={() => choose({ type: 'confidence', value })}>
+                {label} confidence <strong className="ml-1 text-[var(--text)]">{stats.confidence[value]}</strong>
+              </button>
+            ))}
+            <button className={CONTROL} aria-pressed={filter.type === 'mismatch'}
+              onClick={() => choose({ type: 'mismatch' })}>
+              Potential mismatch <strong className="ml-1 text-[var(--text)]">{stats.confidence.mismatch}</strong>
+            </button>
+            <span className="badge-soft">
+              {stats.confidence.userVerified} user verified
+            </span>
           </div>
 
           <div className="flex flex-wrap gap-2" aria-label="Coverage by country and provider">
@@ -85,8 +113,8 @@ export function EpgCoverageDashboard() {
                 <table className="premium-table min-w-[900px]">
                   <thead>
                     <tr>
-                      {['Channel', 'Playlist', 'EPG status', 'Provider', 'XMLTV channel ID', 'Mapping'].map(label =>
-                        <th key={label}>{label}</th>)}
+                      {['Channel', 'Playlist', 'EPG status', 'Confidence', 'Provider',
+                        'XMLTV channel ID', 'Mapping'].map(label => <th key={label}>{label}</th>)}
                     </tr>
                   </thead>
                   <tbody>
@@ -101,6 +129,14 @@ export function EpgCoverageDashboard() {
                           </td>
                           <td><span className="block max-w-[180px] truncate" title={playlistNames.get(row.playlistId) ?? row.playlistId}>{playlistNames.get(row.playlistId) ?? row.playlistId}</span></td>
                           <td><EpgStatusIndicator status={row.status} classification={row.classification} compact /></td>
+                          <td>
+                            <EpgConfidenceIndicator
+                              confidence={row.confidence}
+                              potentialMismatch={row.potentialMismatch}
+                              userVerified={row.userVerified}
+                              compact
+                            />
+                          </td>
                           <td><span className="block max-w-[180px] truncate" title={row.providerName || '—'}>{row.providerName || '—'}</span></td>
                           <td>
                             <span className="block max-w-[220px] truncate font-mono text-[11px] text-[var(--muted)]" title={row.xmltvId || '—'}>

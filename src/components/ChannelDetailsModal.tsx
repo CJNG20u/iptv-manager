@@ -24,6 +24,7 @@ import { getChannelCurrentAndNext } from '../services/programmes';
 import { apiClient } from '../services/apiClient';
 import {
   ChannelLogo,
+  EpgConfidenceIndicator,
   EpgStatusIndicator,
   MatchStatusIndicator,
   ReliabilityIndicator,
@@ -182,6 +183,12 @@ export const ChannelDetailsModal: React.FC = () => {
                 <StreamStatusIndicator status={channel.streamStatus} />
                 <span className="text-neutral-300 dark:text-neutral-700">·</span>
                 <EpgStatusIndicator status={channel.epgStatus} classification={channel.epgClassification} />
+                <EpgConfidenceIndicator
+                  confidence={channel.epgConfidence}
+                  potentialMismatch={channel.epgPotentialMismatch}
+                  userVerified={channel.epgUserVerified}
+                  compact
+                />
                 {channel.epgMatchStatus && (
                   <>
                     <span className="text-neutral-300 dark:text-neutral-700">·</span>
@@ -303,6 +310,63 @@ export const ChannelDetailsModal: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {(channel.epgConfidence || channel.epgMismatchWarnings?.length) && (
+                <div className="rounded-xl border border-neutral-200 dark:border-[#242930] bg-neutral-50/50 dark:bg-[#171A1D] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                        EPG Verification
+                      </p>
+                      <EpgConfidenceIndicator
+                        confidence={channel.epgConfidence}
+                        potentialMismatch={channel.epgPotentialMismatch}
+                        userVerified={channel.epgUserVerified}
+                      />
+                    </div>
+                    <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                      {channel.epgAuditedAt
+                        ? `Audited ${formatRelativeTime(channel.epgAuditedAt)}`
+                        : 'Confidence from cached metadata'}
+                    </span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                    <div>
+                      <span className="text-neutral-500 dark:text-neutral-400">Provider</span>
+                      <p className="font-medium text-neutral-800 dark:text-neutral-200 truncate">
+                        {channel.epgProviders[0]?.providerName || 'Not mapped'}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500 dark:text-neutral-400">Matched channel ID</span>
+                      <p className="font-mono text-neutral-800 dark:text-neutral-200 truncate">
+                        {channel.epgProviders[0]?.providerChannelId || channel.xmltvChannelId}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500 dark:text-neutral-400">Schedule coverage</span>
+                      <p className="font-medium text-neutral-800 dark:text-neutral-200">
+                        {channel.scheduleDurationHours ? `${channel.scheduleDurationHours}h` : 'No usable guide'}
+                      </p>
+                    </div>
+                  </div>
+                  {Boolean(channel.epgConfidenceEvidence?.length) && (
+                    <ul className="mt-2 space-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
+                      {channel.epgConfidenceEvidence!.slice(0, 4).map((item) => (
+                        <li key={item.code}>• {item.detail}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {Boolean(channel.epgMismatchWarnings?.length) && (
+                    <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/8 p-2.5 text-[11px] text-amber-800 dark:text-amber-300">
+                      {channel.epgMismatchWarnings!.map((warning) => (
+                        <p key={warning.code}>⚠ {warning.label}: {warning.detail}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Technical Identifiers & Regional Feed Info */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
                 <div className="p-4 rounded-xl border border-neutral-200 dark:border-[#242930] bg-neutral-50/50 dark:bg-[#171A1D]">

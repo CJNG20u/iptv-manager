@@ -369,6 +369,42 @@ export const Settings: React.FC = () => {
               Failed streams retry with exponential backoff up to {settings.streamFailedBackoffMaxHours}h.
             </p>
           </div>
+
+          <div>
+            <label className="flex items-start gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.epgAuditEnabled === true}
+                onChange={(e) => updateSettings({ epgAuditEnabled: e.target.checked })}
+                className="mt-0.5 w-4 h-4 rounded accent-emerald-600"
+              />
+              <span>
+                <span className="block text-xs font-medium text-neutral-700 dark:text-neutral-300">
+                  Scheduled EPG accuracy audit
+                </span>
+                <span className="mt-0.5 block text-[11px] text-neutral-500 dark:text-neutral-400">
+                  Audit cached mapping evidence periodically. Audit-only; never changes mappings.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
+              EPG Audit Interval (hours)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={168}
+              value={settings.epgAuditIntervalHours ?? 24}
+              onChange={(e) => {
+                const value = Number(e.target.value);
+                if (Number.isFinite(value) && value >= 1 && value <= 168) updateSettings({ epgAuditIntervalHours: value });
+              }}
+              className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
+            />
+          </div>
         </div>
 
         {/* Default Smart EPG Matching Mode */}

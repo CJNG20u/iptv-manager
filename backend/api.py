@@ -58,6 +58,10 @@ def state_signature(db):
           (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='epg_verified_alias'),
           (SELECT COALESCE(MAX(json_extract(body,'$.verifiedAt')),'') FROM documents
              WHERE kind='epg_verified_alias'),
+          (SELECT COUNT(*) FROM documents WHERE kind='epg_audit'),
+          (SELECT COALESCE(SUM(LENGTH(body)),0) FROM documents WHERE kind='epg_audit'),
+          (SELECT COALESCE(MAX(json_extract(body,'$.epgAuditedAt')),'') FROM documents
+             WHERE kind='epg_audit'),
           (SELECT COUNT(*) FROM catalog)
     """).fetchone()
     return (*workspace, *row)
@@ -157,7 +161,8 @@ def verify_epg_selection(db, ch, config, previous, start):
 def channel_guide(db, ch, start):
     assessment = discovery.assess_epg(db, ch, start)
     provider = schedules.provider_name(db, assessment.provider)
-    return {"channel": discovery.with_epg(db, ch, start, assessment), "programmes": [
+    return {"channel": discovery.with_epg(
+        db, ch, start, assessment, audit=discovery.epg_audit_for(db, ch["id"])), "programmes": [
         schedules.programme(ch["id"], assessment.schedule[slot], provider) for slot in sorted(assessment.schedule)]}
 
 
@@ -191,7 +196,8 @@ def activity_snapshot(db):
     logs = [dict(id=j["id"], timestamp=j.get("completedAt") or j["startedAt"],
                  severity={"failed": "error", "completed": "success"}.get(j["status"], "info"),
                  category={"stream_validation": "Streams", "stream_revalidation": "Streams",
-                           "epg_retrieval": "EPG", "deployment_refresh": "Deployment",
+                           "epg_retrieval": "EPG", "epg_audit": "EPG",
+                           "deployment_refresh": "Deployment",
                            "channel_discovery": "Discovery"}.get(j["type"], "System"),
                  title=j["title"], message=j.get("summary") or j["detail"], relatedId=j["relatedId"])
             for j in jobs]
@@ -219,6 +225,7 @@ def state(include_activity: bool = True):
             if cached and cached[0] == cache_key and cached[1] > time.monotonic():
                 return cached[2]
         playlists = collect(db, "playlist")
+        audits = discovery.epg_audit_map(db)
         channels = {}
         channel_assessments = {}
         channel_cache = {}
@@ -256,7 +263,9 @@ def state(include_activity: bool = True):
         def enriched_for(ch, cid, key, assessment):
             cache_key = (cid, key)
             if cache_key not in enriched_cache:
-                enriched_cache[cache_key] = discovery.with_epg(db, ch, start, assessment)
+                enriched_cache[cache_key] = discovery.with_epg(
+                    db, ch, start, assessment,
+                    audit=audits.get(cid) if key == "global" else None)
             return enriched_cache[cache_key]
 
         def timeline_for(cid, key, assessment):
@@ -294,12 +303,16 @@ def state(include_activity: bool = True):
                 if classification_key not in classification_cache:
                     classification_cache[classification_key] = discovery.classification(
                         assessment.schedule, start, config)
+                verification = enriched_cache.get((cid, key)) or channels.get(cid) or audits.get(cid) or {}
                 coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
                                      status=assessment.status,
                                      classification=classification_cache[classification_key],
                                      countryCode=country, providerId=provider,
                                      providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
                                                                 or config.get("exactXmltvId")),
+                                     confidence=verification.get("epgConfidence"),
+                                     potentialMismatch=verification.get("epgPotentialMismatch", False),
+                                     userVerified=verification.get("epgUserVerified", False),
                                      lastRefresh=assessment.fetched, locked=bool(config.get("locked"))))
         workspace_ids = discovery.workspace_channel_ids(db)
         for cid in sorted(workspace_ids - channels.keys()):
@@ -476,9 +489,12 @@ def settings(value: dict):
         for name, low, high in (("streamRevalidateWorkingHours", 1, 168),
                                 ("streamRevalidateUnstableHours", 1, 24),
                                 ("streamFailedBackoffMinutes", 15, 240),
-                                ("streamFailedBackoffMaxHours", 1, 72)):
+                                ("streamFailedBackoffMaxHours", 1, 72),
+                                ("epgAuditIntervalHours", 1, 168)):
             if name in value and (type(value[name]) is not int or not low <= value[name] <= high):
                 raise HTTPException(422, f"Invalid value for {name}")
+        if "epgAuditEnabled" in value and type(value["epgAuditEnabled"]) is not bool:
+            raise HTTPException(422, "epgAuditEnabled must be true or false")
         put(db, "settings", value, "user")
     return value
 
@@ -1176,11 +1192,11 @@ def create_job(value: dict):
                                    category=value.get("category", "All"), epg_status="potential")
             ids = [ch["id"] for ch in result["channels"]]
         if kind not in {"channel_discovery", "epg_retrieval", "smart_epg_matching", "stream_validation",
-                        "stream_revalidation", "find_working_channels", "catalog_refresh"}:
+                        "stream_revalidation", "epg_audit", "find_working_channels", "catalog_refresh"}:
             raise HTTPException(422, "Unsupported job type")
         if not isinstance(ids, list) or len(ids) > 100000 or any(not isinstance(cid, str) for cid in ids):
             raise HTTPException(422, "Job supports up to 100000 selected feed IDs")
-        if not ids and not filters and kind != "catalog_refresh":
+        if not ids and not filters and kind not in {"catalog_refresh", "epg_audit"}:
             raise HTTPException(422, "Select at least one feed or provide discovery filters")
         args = {"ids": list(dict.fromkeys(ids)), "filters": filters}
         if kind in SEARCH_JOB_TYPES:
