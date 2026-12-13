@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
@@ -22,10 +23,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import bulk_epg, discovery, engine, schedules, security, store
-from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, discovery_signature,
-                   discovery_summary, enqueue, pause_discovery, record_probe,
-                   resume_discovery, selected_stream, update)
+from . import bulk_epg, discovery, engine, reliability, schedules, security, store
+from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, deployment_failover_blocked,
+                   discovery_signature, discovery_summary, enqueue, pause_discovery,
+                   record_probe, resume_discovery, selected_stream, update)
 from .network import download, endpoint
 from .playlist import ASSETS, import_m3u, render
 from .playlist_folders import catalog_country_names, ordered_items, validate_organization
@@ -189,8 +190,9 @@ def activity_snapshot(db):
         job.pop("args", None)
     logs = [dict(id=j["id"], timestamp=j.get("completedAt") or j["startedAt"],
                  severity={"failed": "error", "completed": "success"}.get(j["status"], "info"),
-                 category={"stream_validation": "Streams", "epg_retrieval": "EPG",
-                           "deployment_refresh": "Deployment", "channel_discovery": "Discovery"}.get(j["type"], "System"),
+                 category={"stream_validation": "Streams", "stream_revalidation": "Streams",
+                           "epg_retrieval": "EPG", "deployment_refresh": "Deployment",
+                           "channel_discovery": "Discovery"}.get(j["type"], "System"),
                  title=j["title"], message=j.get("summary") or j["detail"], relatedId=j["relatedId"])
             for j in jobs]
     return dict(jobs=jobs, logs=logs, discovery=latest_discovery(db))
@@ -471,6 +473,12 @@ def settings(value: dict):
         if "concurrentValidationLimit" in value and (
                 type(value["concurrentValidationLimit"]) is not int or not 1 <= value["concurrentValidationLimit"] <= 4):
             raise HTTPException(422, "Use a probe concurrency of 1 to 4")
+        for name, low, high in (("streamRevalidateWorkingHours", 1, 168),
+                                ("streamRevalidateUnstableHours", 1, 24),
+                                ("streamFailedBackoffMinutes", 15, 240),
+                                ("streamFailedBackoffMaxHours", 1, 72)):
+            if name in value and (type(value[name]) is not int or not low <= value[name] <= high):
+                raise HTTPException(422, f"Invalid value for {name}")
         put(db, "settings", value, "user")
     return value
 
@@ -484,6 +492,18 @@ def save_playlist(pid: str, value: dict):
         raise HTTPException(422, "Invalid playlist items")
     if any(not isinstance(item.get("itemId"), str) or not isinstance(item.get("channelId"), str) for item in items):
         raise HTTPException(422, "Each playlist item requires its own ID and feed ID")
+    with database() as db:
+        existing = get(db, "playlist", pid)
+    previous_items = set() if not existing else {item.get("itemId") for item in existing.get("items", [])}
+    new_ids = list(dict.fromkeys(item["channelId"] for item in items
+                                 if item.get("itemId") not in previous_items))
+    if new_ids:
+        with database() as db:
+            channels = [ch for cid in new_ids if (ch := channel(db, cid))]
+        chosen = revalidate_stale_before_addition(channels)
+        for item in items:
+            if item.get("itemId") not in previous_items and item["channelId"] in chosen:
+                item["preferredStreamId"] = chosen[item["channelId"]]
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         existing = get(db, "playlist", pid)
@@ -541,6 +561,86 @@ def playlist_addition_ids(value):
     if not isinstance(ids, list) or len(ids) > 10000 or any(not isinstance(cid, str) for cid in ids):
         raise HTTPException(422, "Provide up to 10000 feed IDs")
     return list(dict.fromkeys(ids))
+
+
+REVALIDATE_ADD_LIMIT = 50
+
+
+def revalidate_stale_before_addition(channels, *, strict=False):
+    """Probe stale selected streams before a feed is added to a playlist.
+
+    The check is intentionally bounded and only applies to streams that already
+    carry an explicit timestamp. Legacy documents without a check history are
+    left to the normal background validation cadence.
+    """
+    now = engine.now()
+    stale = []
+    for ch in channels:
+        source = reliability.selected_stream(ch)
+        if not source:
+            continue
+        checked = source.get("lastCheckedAt") or source.get("checkedAt") or ch.get("lastValidatedAt")
+        if checked and reliability.is_stale(source, now):
+            stale.append((ch, source))
+    if not stale:
+        return {}
+    if len(stale) > REVALIDATE_ADD_LIMIT:
+        if strict:
+            raise HTTPException(409, f"{len(stale)} selected channels need a stream recheck. "
+                                     "Run Force Recheck and try again.")
+        return {}
+    with database() as db:
+        prefs = get(db, "settings", "user") or {}
+    timeout = max(2, min(int(prefs.get("streamValidationTimeoutSec", 8)), 30))
+    concurrency = max(1, min(int(prefs.get("concurrentValidationLimit", 2)), 4))
+
+    def check(item):
+        ch, source = item
+        result = probe(source, timeout=timeout)
+        record_probe(ch["id"], source["id"], result, prefs)
+        if result.get("status") == "verified":
+            return ch["id"], source["id"]
+        for alternative in reliability.ranked_streams(ch):
+            if alternative["id"] == source["id"] or alternative.get("status") in reliability.FAILED_STATUSES:
+                continue
+            alternative_result = probe(alternative, timeout=timeout)
+            record_probe(ch["id"], alternative["id"], alternative_result, prefs)
+            if alternative_result.get("status") == "verified":
+                return ch["id"], alternative["id"]
+        return ch["id"], None
+
+    results = []
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = [executor.submit(check, item) for item in stale]
+        for future in futures:
+            results.append(future.result())
+
+    failures = []
+    chosen = {}
+    blocked_cache = {}
+    with database() as db:
+        for cid, _ in results:
+            ch = channel(db, cid)
+            if not ch:
+                continue
+            verified = reliability.best_stream(ch, verified_only=True)
+            if not verified:
+                failures.append(cid)
+                continue
+            chosen[cid] = verified["id"]
+            ch["bestStreamId"] = verified["id"]
+            # A global channel change must not silently move an existing
+            # deployment. New playlist items pin the verified source instead.
+            if not deployment_failover_blocked(db, cid, blocked_cache):
+                ch["selectedStreamId"] = verified["id"]
+                ch["streamStatus"] = "verified"
+                ch["lastValidatedAt"] = verified.get("lastCheckedAt") or verified.get("checkedAt")
+                ch.pop("pendingFailoverStreamId", None)
+            ch["streamReliability"] = reliability.summary(ch)
+            put(db, "channel", ch)
+    if failures and strict:
+        raise HTTPException(409, f"{len(failures)} stale stream(s) failed revalidation and have no verified alternative.")
+    return chosen
 
 
 def playlist_item_feed(db, item):
@@ -604,6 +704,10 @@ def verified_addition_preview(db, playlist, ids):
 def preview_verified_additions(pid: str, value: dict):
     ids = playlist_addition_ids(value)
     with database() as db:
+        require(db, "playlist", pid)
+        channels = [ch for cid in ids if (ch := channel(db, cid))]
+    revalidate_stale_before_addition(channels, strict=True)
+    with database() as db:
         db.execute("BEGIN")
         return verified_addition_preview(db, require(db, "playlist", pid), ids)
 
@@ -611,10 +715,13 @@ def preview_verified_additions(pid: str, value: dict):
 @app.post(API + "/playlists/{pid}/items")
 def append_playlist_channels(pid: str, value: dict):
     ids = playlist_addition_ids(value)
+    verified = value.get("verifiedWorkspace") is True
+    with database() as db:
+        channels = [ch for cid in ids if (ch := channel(db, cid))]
+    chosen_streams = revalidate_stale_before_addition(channels, strict=verified)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         existing = require(db, "playlist", pid)
-        verified = value.get("verifiedWorkspace") is True
         if verified:
             preview = verified_addition_preview(db, existing, ids)
             if preview["newIds"] and preview != value.get("expectedPreview"):
@@ -638,7 +745,17 @@ def append_playlist_channels(pid: str, value: dict):
                 additions.append(cid)
             ids = additions
         assignment = {"organization": value.get("organization", "country_category"), "folderId": value.get("folderId")}
-        additions = [dict(itemId=uuid4().hex, channelId=cid, **assignment) for cid in ids]
+        additions = []
+        for cid in ids:
+            item = dict(itemId=uuid4().hex, channelId=cid, **assignment)
+            pinned = chosen_streams.get(cid)
+            if not pinned and verified:
+                current = channel(db, cid)
+                best = reliability.best_stream(current, verified_only=True) if current else None
+                pinned = best["id"] if best else None
+            if pinned:
+                item["preferredStreamId"] = pinned
+            additions.append(item)
         playlist = existing
         added_channels = []
         publication_jobs = []
@@ -855,6 +972,22 @@ def stream_probe(cid: str, sid: str):
     return {**result, "channelId": cid, "streamId": sid}
 
 
+@app.post(API + "/streams/recheck")
+def recheck_streams(value: dict = Body(default={})):
+    """Queue an explicit bounded recheck of workspace streams (never the catalog)."""
+    ids = value.get("ids")
+    if ids is None:
+        with database() as db:
+            ids = sorted(discovery.workspace_channel_ids(db))
+    if not isinstance(ids, list) or len(ids) > 100000 or any(not isinstance(cid, str) for cid in ids):
+        raise HTTPException(422, "Provide up to 100000 channel IDs")
+    with database() as db:
+        ids = list(dict.fromkeys(ids))
+        job = enqueue(db, "stream_revalidation", value.get("title", "Force stream recheck"),
+                      {"ids": ids, "force": True})
+    return job
+
+
 @app.get(API + "/channels/{cid}/replacements")
 def replacements(cid: str):
     with database() as db:
@@ -1043,7 +1176,7 @@ def create_job(value: dict):
                                    category=value.get("category", "All"), epg_status="potential")
             ids = [ch["id"] for ch in result["channels"]]
         if kind not in {"channel_discovery", "epg_retrieval", "smart_epg_matching", "stream_validation",
-                        "find_working_channels", "catalog_refresh"}:
+                        "stream_revalidation", "find_working_channels", "catalog_refresh"}:
             raise HTTPException(422, "Unsupported job type")
         if not isinstance(ids, list) or len(ids) > 100000 or any(not isinstance(cid, str) for cid in ids):
             raise HTTPException(422, "Job supports up to 100000 selected feed IDs")
@@ -1149,20 +1282,29 @@ def save_deployment(did: str, value: dict):
         db.execute("BEGIN IMMEDIATE")
         old = get(db, "deployment", did)
         if old:
-            edits = {"name", "autoStreamUpdates", "autoEpgUpdates", "refreshIntervalHours",
-                     "epgDurationDays", "accessTokenEnabled", "status"}
+            edits = {"name", "autoStreamUpdates", "autoEpgUpdates", "autoFailover", "refreshIntervalHours",
+                     "epgDurationDays", "accessTokenEnabled", "preserveLastKnownGood", "status"}
             dep = {**old, **{k:v for k,v in value.items() if k in edits}}
             if not get(db, "playlist", dep["playlistId"]) and dep["status"] != "paused":
                 raise HTTPException(409, "The source playlist was deleted")
         else:
             require(db, "playlist", value.get("playlistId"))
-            slug = value.get("slug", "")
-            if not SLUG.fullmatch(slug) or any(d["slug"] == slug for d in collect(db, "deployment")):
-                raise HTTPException(409, "Choose a unique URL slug")
-            dep = {**value, "id": did, "accessToken": secrets.token_urlsafe(32), "createdAt": timestamp(),
+            slug = value.get("slug")
+            if not isinstance(slug, str) or not SLUG.fullmatch(slug):
+                raise HTTPException(422, "URL slug must be 1-80 characters using lowercase letters, "
+                                         "numbers or hyphens, and start with a letter or number.")
+            owner = next((d for d in collect(db, "deployment") if d["slug"] == slug), None)
+            if owner:
+                raise HTTPException(409, f"URL slug '{slug}' is already used by '{owner['name']}'. "
+                                         "Edit that deployment or choose a different slug.")
+            dep = {**value, "id": did,
+                   "accessToken": secrets.token_urlsafe(32), "createdAt": timestamp(),
                    "provenance": "verified_backend", "status": "active", "versions": [], "currentVersion": 0,
                    "channelCount": 0, "workingStreams": 0, "epgCoveragePct": 0, "lastRefreshedAt": "",
                    "nextScheduledRefreshAt": (engine.now()+timedelta(hours=12)).isoformat()}
+            dep.setdefault("autoFailover", False)
+        if "autoFailover" in dep and type(dep["autoFailover"]) is not bool:
+            raise HTTPException(422, "autoFailover must be true or false")
         if dep.get("refreshIntervalHours") not in {6, 12, 24} or dep.get("epgDurationDays") not in {1, 3, 7}:
             raise HTTPException(422, "Invalid deployment refresh interval or guide duration")
         dep["updatedAt"] = timestamp()

@@ -309,6 +309,66 @@ export const Settings: React.FC = () => {
               className="w-full accent-emerald-600 mt-2"
             />
           </div>
+
+          <div>
+            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
+              Verified Recheck (hours)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={168}
+              value={settings.streamRevalidateWorkingHours}
+              onChange={(e) => {
+                const value = Number(e.target.value);
+                if (Number.isFinite(value) && value >= 1 && value <= 168) updateSettings({ streamRevalidateWorkingHours: value });
+              }}
+              className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
+            />
+            <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+              Working streams are rechecked every 24 hours by default.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
+              Unstable Recheck (hours)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={24}
+              value={settings.streamRevalidateUnstableHours}
+              onChange={(e) => {
+                const value = Number(e.target.value);
+                if (Number.isFinite(value) && value >= 1 && value <= 24) updateSettings({ streamRevalidateUnstableHours: value });
+              }}
+              className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
+            />
+            <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+              Streams with prior failures or low reliability are rechecked more often.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
+              Failed Backoff Base (minutes)
+            </label>
+            <input
+              type="number"
+              min={15}
+              max={240}
+              value={settings.streamFailedBackoffMinutes}
+              onChange={(e) => {
+                const value = Number(e.target.value);
+                if (Number.isFinite(value) && value >= 15 && value <= 240) updateSettings({ streamFailedBackoffMinutes: value });
+              }}
+              className="w-full px-3 py-2 text-sm rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038]"
+            />
+            <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+              Failed streams retry with exponential backoff up to {settings.streamFailedBackoffMaxHours}h.
+            </p>
+          </div>
         </div>
 
         {/* Default Smart EPG Matching Mode */}

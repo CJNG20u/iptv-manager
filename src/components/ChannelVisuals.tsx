@@ -86,6 +86,30 @@ export const StreamStatusIndicator: React.FC<{
   );
 };
 
+export const ReliabilityIndicator: React.FC<{
+  score?: number | null;
+  unstable?: boolean;
+  label?: string;
+  className?: string;
+}> = ({ score, unstable = false, label = 'reliability', className = '' }) => {
+  if (score === undefined || score === null) return null;
+  const bounded = Math.max(0, Math.min(100, Math.round(score)));
+  const tone = bounded >= 80 && !unstable
+    ? 'bg-emerald-500 text-emerald-700 dark:text-emerald-400'
+    : bounded >= 55
+      ? 'bg-amber-500 text-amber-700 dark:text-amber-400'
+      : 'bg-rose-500 text-rose-700 dark:text-rose-400';
+  return (
+    <span
+      className={`inline-flex items-center gap-1 text-[11px] font-medium tabular-nums whitespace-nowrap ${tone.split(' ').slice(1).join(' ')} ${className}`}
+      title={`Stream ${label}: ${bounded}%${unstable ? ' (unstable cadence)' : ''}`}
+    >
+      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${tone.split(' ')[0]}`} />
+      {bounded}%
+    </span>
+  );
+};
+
 export const EpgStatusIndicator: React.FC<{
   status: EpgStatus;
   classification?: EpgClassification;

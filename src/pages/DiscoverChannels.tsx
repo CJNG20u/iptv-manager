@@ -24,6 +24,7 @@ import {
   ChannelLogo,
   EpgStatusIndicator,
   MatchStatusIndicator,
+  ReliabilityIndicator,
   StreamStatusIndicator,
   formatChannelProviderLabel,
   formatClockTime,
@@ -1048,7 +1049,11 @@ export const DiscoverChannels: React.FC = () => {
                       {/* Stream & EPG Status */}
                       <td className="py-3 px-3 align-middle">
                         <div className="flex flex-col gap-1">
-                          <StreamStatusIndicator status={ch.streamStatus} />
+                          <div className="flex items-center gap-2">
+                            <StreamStatusIndicator status={ch.streamStatus} />
+                            <ReliabilityIndicator score={ch.streamReliability?.score}
+                              unstable={ch.streamReliability?.unstable} />
+                          </div>
                           {ch.lastValidatedAt && (
                             <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
                               Tested {formatRelativeTime(ch.lastValidatedAt)}
@@ -1263,7 +1268,11 @@ export const DiscoverChannels: React.FC = () => {
                   {/* Statuses */}
                   <div className="mt-3 pt-3 border-t border-neutral-100 dark:border-[#22272E] flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-col gap-0.5">
-                      <StreamStatusIndicator status={ch.streamStatus} />
+                      <div className="flex items-center gap-2">
+                        <StreamStatusIndicator status={ch.streamStatus} />
+                        <ReliabilityIndicator score={ch.streamReliability?.score}
+                          unstable={ch.streamReliability?.unstable} />
+                      </div>
                       {ch.lastValidatedAt && (
                         <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
                           Tested {formatRelativeTime(ch.lastValidatedAt)}

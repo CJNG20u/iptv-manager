@@ -39,7 +39,7 @@ import {
   RefreshIntervalHours,
 } from '../types/iptv';
 
-
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 
 export const Deployments: React.FC = () => {
   const {
@@ -73,6 +73,7 @@ export const Deployments: React.FC = () => {
   const [depSlug, setDepSlug] = useState('');
   const [autoStreamUpdates, setAutoStreamUpdates] = useState(true);
   const [autoEpgUpdates, setAutoEpgUpdates] = useState(true);
+  const [autoFailover, setAutoFailover] = useState(false);
   const [refreshIntervalHours, setRefreshIntervalHours] = useState<RefreshIntervalHours>(
     settings.autoRefreshIntervalHours
   );
@@ -99,17 +100,47 @@ export const Deployments: React.FC = () => {
       const targetPl =
         playlists.find((p) => p.id === deployWizardPlaylistId) ?? playlists[0] ?? null;
       if (targetPl) {
-        setEditingDepId(null);
-        setSelectedPlaylistId(targetPl.id);
-        setDepName(`${targetPl.name} Feed`);
-        setDepSlug(targetPl.slug);
-        setWizardStep(1);
-        setValidationReport(null);
+        const linked = deployments.find((dep) => dep.playlistId === targetPl.id);
+        if (linked) {
+          // Deploying a playlist that already has an endpoint opens its
+          // existing deployment instead of creating a duplicate slug.
+          setEditingDepId(linked.id);
+          setSelectedPlaylistId(linked.playlistId);
+          setDepName(linked.name);
+          setDepSlug(linked.slug);
+          setAutoStreamUpdates(linked.autoStreamUpdates);
+          setAutoEpgUpdates(linked.autoEpgUpdates);
+          setAutoFailover(linked.autoFailover === true);
+          setRefreshIntervalHours(linked.refreshIntervalHours);
+          setEpgDurationDays(linked.epgDurationDays);
+          setPreserveLastKnownGood(linked.preserveLastKnownGood);
+          setAccessTokenEnabled(linked.accessTokenEnabled);
+          setAccessToken(linked.accessToken);
+          setValidationReport(null);
+          setWizardStep(2);
+        } else {
+          setEditingDepId(null);
+          setSelectedPlaylistId(targetPl.id);
+          setDepName(`${targetPl.name} Feed`);
+          setDepSlug(targetPl.slug);
+          setWizardStep(1);
+          setValidationReport(null);
+        }
         setWizardOpen(true);
       }
       openDeployWizardForPlaylist(null);
     }
-  }, [deployWizardPlaylistId, openDeployWizardForPlaylist, playlists]);
+  }, [deployWizardPlaylistId, openDeployWizardForPlaylist, playlists, deployments]);
+
+  const wizardSlug = slugify(depSlug || depName);
+  const slugFormatValid = SLUG_PATTERN.test(wizardSlug);
+  const slugConflict = deployments.find(
+    (dep) => dep.slug === wizardSlug && dep.id !== editingDepId
+  );
+  const linkedWizardDeployment = deployments.find(
+    (dep) => dep.playlistId === selectedPlaylistId && dep.id !== editingDepId
+  );
+  const slugBlocked = !editingDepId && (!slugFormatValid || Boolean(slugConflict));
 
   const startNewWizard = () => {
     const first = playlists[0];
@@ -119,6 +150,7 @@ export const Deployments: React.FC = () => {
     setDepSlug(first ? first.slug : 'my-playlist');
     setAutoStreamUpdates(true);
     setAutoEpgUpdates(true);
+    setAutoFailover(false);
     setRefreshIntervalHours(settings.autoRefreshIntervalHours);
     setEpgDurationDays(settings.defaultEpgDurationDays);
     setPreserveLastKnownGood(true);
@@ -136,6 +168,7 @@ export const Deployments: React.FC = () => {
     setDepSlug(dep.slug);
     setAutoStreamUpdates(dep.autoStreamUpdates);
     setAutoEpgUpdates(dep.autoEpgUpdates);
+    setAutoFailover(dep.autoFailover === true);
     setRefreshIntervalHours(dep.refreshIntervalHours);
     setEpgDurationDays(dep.epgDurationDays);
     setPreserveLastKnownGood(dep.preserveLastKnownGood);
@@ -162,12 +195,25 @@ export const Deployments: React.FC = () => {
 
   const handleFinalizeDeploy = async () => {
     if (savingDeployment) return;
+    if (!editingDepId) {
+      if (!slugFormatValid) {
+        pushToast('Invalid URL slug', 'error',
+          'Use 1-80 lowercase letters, numbers or hyphens, starting with a letter or number.');
+        return;
+      }
+      if (slugConflict) {
+        pushToast('URL slug already in use', 'error',
+          `The slug "${wizardSlug}" belongs to "${slugConflict.name}". Edit that deployment or choose a different slug.`);
+        return;
+      }
+    }
     setSavingDeployment(true);
     if (editingDepId) {
       const saved = await updateDeployment(editingDepId, {
         name: depName.trim() || 'Untitled Deployment',
         autoStreamUpdates,
         autoEpgUpdates,
+        autoFailover,
         refreshIntervalHours,
         epgDurationDays,
         preserveLastKnownGood,
@@ -184,9 +230,10 @@ export const Deployments: React.FC = () => {
     const saved = await createDeployment({
       playlistId: selectedPlaylistId,
       name: depName.trim() || 'Untitled Deployment',
-      slug: slugify(depSlug || depName),
+      slug: wizardSlug,
       autoStreamUpdates,
       autoEpgUpdates,
+      autoFailover,
       refreshIntervalHours,
       epgDurationDays,
       preserveLastKnownGood,
@@ -570,6 +617,21 @@ export const Deployments: React.FC = () => {
               {/* STEP 1 */}
               {wizardStep === 1 && (
                 <div className="space-y-2.5">
+                  {linkedWizardDeployment && (
+                    <div className="p-3 rounded-lg border border-sky-500/30 bg-sky-500/8 text-xs text-sky-800 dark:text-sky-300 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        This playlist is already deployed as "{linkedWizardDeployment.name}" at
+                        <span className="font-mono"> /{linkedWizardDeployment.slug}</span>.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openEditDeployment(linkedWizardDeployment)}
+                        className="font-semibold underline underline-offset-2 whitespace-nowrap"
+                      >
+                        Edit that deployment
+                      </button>
+                    </div>
+                  )}
                   {playlists.map((pl) => {
                     const st = computePlaylistStats(pl, channelMap);
                     const isPicked = selectedPlaylistId === pl.id;
@@ -632,8 +694,38 @@ export const Deployments: React.FC = () => {
                         value={depSlug}
                         disabled={Boolean(editingDepId)}
                         onChange={(e) => setDepSlug(slugify(e.target.value))}
-                        className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-neutral-50 dark:bg-[#111315] border border-neutral-200 dark:border-[#2A3038] disabled:opacity-60"
+                        aria-invalid={!editingDepId && (Boolean(slugConflict) || !slugFormatValid)}
+                        className={`w-full px-3 py-2 text-sm font-mono rounded-lg bg-neutral-50 dark:bg-[#111315] border disabled:opacity-60 ${
+                          !editingDepId && (slugConflict || !slugFormatValid)
+                            ? 'border-rose-400 dark:border-rose-500'
+                            : 'border-neutral-200 dark:border-[#2A3038]'
+                        }`}
                       />
+                      {!editingDepId && !slugFormatValid && (
+                        <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+                          Use 1-80 lowercase letters, numbers or hyphens, starting with a letter or number.
+                        </p>
+                      )}
+                      {!editingDepId && slugConflict && (
+                        <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+                          "{wizardSlug}" is already used by "{slugConflict.name}".
+                          {' '}
+                          <button
+                            type="button"
+                            onClick={() => openEditDeployment(slugConflict)}
+                            className="font-semibold underline underline-offset-2"
+                          >
+                            Edit that deployment
+                          </button>
+                          {' '}or choose a different slug.
+                        </p>
+                      )}
+                      {!editingDepId && linkedWizardDeployment && !slugConflict && (
+                        <p className="mt-1 text-xs text-sky-700 dark:text-sky-300">
+                          This playlist is already deployed. Editing that deployment keeps its URL and
+                          token unchanged; a new slug creates an additional endpoint.
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -695,13 +787,31 @@ export const Deployments: React.FC = () => {
                           Automatic stream updates
                         </p>
                         <p className="text-xs text-neutral-500">
-                          Re-validate streams and switch to verified mirrors automatically on refresh.
+                          Re-validate streams during scheduled refreshes. A source switch requires the opt-in below.
                         </p>
                       </div>
                       <input
                         type="checkbox"
                         checked={autoStreamUpdates}
                         onChange={(e) => setAutoStreamUpdates(e.target.checked)}
+                        className="mt-1 w-4 h-4 accent-emerald-600"
+                      />
+                    </label>
+
+                    <label className="flex items-start justify-between gap-4 cursor-pointer">
+                      <div>
+                        <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                          Failover in this published playlist (opt-in)
+                        </p>
+                        <p className="text-xs text-neutral-500">
+                          When the selected stream fails, publish a verified alternative from the same channel.
+                          Disabled by default so existing deployed URLs never change silently.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={autoFailover}
+                        onChange={(e) => setAutoFailover(e.target.checked)}
                         className="mt-1 w-4 h-4 accent-emerald-600"
                       />
                     </label>
@@ -828,6 +938,43 @@ export const Deployments: React.FC = () => {
               {/* STEP 4 */}
               {wizardStep === 4 && (
                 <div className="space-y-4">
+                  {slugBlocked && (
+                    <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 space-y-2 text-xs text-rose-700 dark:text-rose-300">
+                      <p className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4" />
+                        {slugConflict ? 'Choose a unique URL slug' : 'Invalid URL slug'}
+                      </p>
+                      {slugConflict ? (
+                        <p>
+                          "{wizardSlug}" is already used by "{slugConflict.name}". Edit that
+                          deployment instead of creating a duplicate, or go back and choose a
+                          different slug.
+                        </p>
+                      ) : (
+                        <p>
+                          Use 1-80 lowercase letters, numbers or hyphens, starting with a letter or number.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-3 pt-1">
+                        {slugConflict && (
+                          <button
+                            type="button"
+                            onClick={() => openEditDeployment(slugConflict)}
+                            className="font-semibold underline underline-offset-2"
+                          >
+                            Edit "{slugConflict.name}"
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setWizardStep(2)}
+                          className="font-semibold underline underline-offset-2"
+                        >
+                          Back to configuration
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/8">
                     <p className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                       Ready to publish "{depName}"
@@ -844,7 +991,7 @@ export const Deployments: React.FC = () => {
                     {Object.entries(
                       buildDeploymentUrls(
                         settings.serverBaseUrl,
-                        slugify(depSlug || depName),
+                        wizardSlug,
                         accessTokenEnabled,
                         accessToken
                       )
@@ -891,7 +1038,7 @@ export const Deployments: React.FC = () => {
               {wizardStep === 2 && (
                 <button
                   type="button"
-                  disabled={!depName.trim()}
+                  disabled={!depName.trim() || slugBlocked}
                   onClick={runStep3Validation}
                   className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
                 >
@@ -914,8 +1061,8 @@ export const Deployments: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleFinalizeDeploy}
-                  disabled={savingDeployment}
-                  className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
+                  disabled={savingDeployment || slugBlocked}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
                 >
                   <Rocket className="w-3.5 h-3.5" />
                   <span>{editingDepId ? 'Save Deployment' : 'Deploy Now'}</span>

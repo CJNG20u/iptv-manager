@@ -26,6 +26,7 @@ import {
   ChannelLogo,
   EpgStatusIndicator,
   MatchStatusIndicator,
+  ReliabilityIndicator,
   StreamStatusIndicator,
   formatClockTime,
   formatRelativeTime,
@@ -614,6 +615,7 @@ export const ChannelDetailsModal: React.FC = () => {
                             </p>
                             <div className="mt-2 pl-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                               <StreamStatusIndicator status={stream.status} />
+                              <ReliabilityIndicator score={stream.reliabilityScore} />
                               <span className="text-neutral-400 font-mono tabular-nums">
                                 {stream.format} · {stream.resolution} · {stream.codec}
                               </span>

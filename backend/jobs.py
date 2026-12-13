@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import re
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from threading import Thread
 
-from . import bulk_epg, cancellation, catalog, discovery, engine, schedules
+from . import bulk_epg, cancellation, catalog, discovery, engine, reliability, schedules
 from .cancellation import JobCancelled as Cancelled
 from .playlist_folders import catalog_country_names, ordered_items
 from .playlist import render
@@ -23,8 +24,29 @@ class Paused(Exception):
 
 
 SEARCH_JOB_TYPES = {"channel_discovery", "epg_retrieval", "smart_epg_matching",
-                    "stream_validation", "find_working_channels", "catalog_refresh"}
+                    "stream_validation", "stream_revalidation",
+                    "find_working_channels", "catalog_refresh"}
 FAILED_STREAM_STATUSES = discovery.FAILED_STREAMS
+MAX_REVALIDATION_CHANNELS = 500
+MAX_ALTERNATIVE_STREAMS = reliability.MAX_ALTERNATIVES
+PROVIDER_ATTEMPTS = 2
+PROVIDER_RETRY_DELAY = 0.5
+
+
+def provider_error_detail(error, limit=180):
+    """Safe, provider-specific failure text for jobs, logs and health reports."""
+    message = " ".join(str(error).split())
+    message = re.sub(r"https?://\S+", "<url>", message)
+    if len(message) > limit:
+        message = message[:limit - 1] + "..."
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def provider_transient(error):
+    """Permanent parse/configuration errors are not retried like transport failures."""
+    if isinstance(error, engine.ProviderUnavailable):
+        return True
+    return not isinstance(error, (ValueError, TypeError))
 
 
 def job_cancelled(job_id):
@@ -88,8 +110,8 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
                                           days, cancelled=cancelled)
             except Cancelled:
                 raise
-            except Exception:
-                errors.add("Custom XMLTV retrieval failed")
+            except Exception as exc:
+                errors.add(f"Custom XMLTV {feed}: {provider_error_detail(exc)}")
             continue
         with database() as db:
             selected_guide, selected_provider, _ = schedules.selected(db, ch, item, item_mode, start, end)
@@ -121,7 +143,7 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
         with database() as db:
             history = get(db, "provider_failure", site)
             if history and history["retry"] > timestamp():
-                errors.add(f"{site}: retry scheduled")
+                errors.add(f"{site}: retry scheduled for {history['retry']}")
                 continue
             for feed, row in rows:
                 if engine.has_current_programme(combined[feed], start) and len(
@@ -139,37 +161,143 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
             cancellation.check(cancelled)
             if time.monotonic() >= deadline:
                 return sorted({*errors, "EPG job reached its retrieval time budget"})
-            try:
-                group = dict(batch_items[offset:offset + 25])
-                retrieved = schedules.retrieve(site, group, start, days, cancelled=cancelled)
-                cancellation.check(cancelled)
-                if len(retrieved) < len(group):
-                    errors.add(f"{site}: no usable programmes for one or more exact feeds")
-                for feed, guide in retrieved.items():
-                    engine.merge_schedule(combined[feed], guide)
-            except Cancelled:
-                raise
-            except Exception as exc:
-                LOG.warning("Provider %s failed (%s)", site, type(exc).__name__)
-                errors.add(f"{site}: {type(exc).__name__}")
+            group = dict(batch_items[offset:offset + 25])
+            retrieved = None
+            failure = None
+            for attempt in range(PROVIDER_ATTEMPTS):
+                try:
+                    retrieved = schedules.retrieve(site, group, start, days, cancelled=cancelled)
+                    break
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    failure = exc
+                    if attempt + 1 >= PROVIDER_ATTEMPTS or not provider_transient(exc):
+                        break
+                    # A truncated response or reset connection is worth one
+                    # bounded retry; the provider cache remains untouched.
+                    time.sleep(PROVIDER_RETRY_DELAY)
+            if retrieved is None:
+                detail = provider_error_detail(failure)
+                LOG.warning("Provider %s failed (%s)", site, detail)
+                errors.add(f"{site}: {detail}")
+                # Safe recovery: keep merging the provider's cached guide for
+                # this run even when the upstream is temporarily unavailable.
                 with database() as db:
+                    for feed, row in group.items():
+                        cached, _ = schedules.cached(db, site, feed, row.get("site_id"), start, end)
+                        if cached:
+                            engine.merge_schedule(combined[feed], cached)
                     failures = (history or {}).get("count", 0) + 1
                     put(db, "provider_failure", dict(id=site, count=failures, retry=(
                         engine.now() + timedelta(minutes=min(120, 5 * 2 ** min(failures, 5)))).isoformat()))
                 batch_failed = True
                 break
+            cancellation.check(cancelled)
+            if len(retrieved) < len(group):
+                errors.add(f"{site}: no usable programmes for one or more exact feeds")
+            for feed, guide in retrieved.items():
+                engine.merge_schedule(combined[feed], guide)
         if batch and not batch_failed:
             with database() as db:
                 db.execute("DELETE FROM documents WHERE kind='provider_failure' AND id=?", (site,))
     return sorted(errors)
 
 
-def check_streams(job, pairs, *, all_streams=False, select_working=False):
+def provider_retry_at(db, now=None, limit_hours=6):
+    """Schedule the next deployment attempt after the providers' own backoff."""
+    now = now or engine.now()
+    retries = []
+    for row in db.execute("SELECT body FROM documents WHERE kind='provider_failure'"):
+        try:
+            retry = datetime.fromisoformat(json.loads(row[0]).get("retry", ""))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if retry > now:
+            retries.append(retry)
+    if not retries:
+        return now + timedelta(minutes=30)
+    return min(max(retries), now + timedelta(hours=limit_hours))
+
+
+def deployment_failure_backoff(db, job):
+    """Keep a failed scheduled refresh from retrying before provider backoff."""
+    if job.get("type") != "deployment_refresh" or not job.get("relatedId"):
+        return
+    deployment = get(db, "deployment", job["relatedId"])
+    if deployment and deployment["status"] != "paused":
+        deployment.update(status="error",
+                          nextScheduledRefreshAt=provider_retry_at(db).isoformat())
+        put(db, "deployment", deployment)
+
+
+def deployment_failover_blocked(db, cid, cache=None):
+    """Deployments must opt in before a stream change may move their URL."""
+    if cache is not None and cid in cache:
+        return cache[cid]
+    blocked = False
+    for deployment in collect(db, "deployment"):
+        if deployment.get("status") == "paused" or deployment.get("autoFailover") is True:
+            continue
+        playlist = get(db, "playlist", deployment.get("playlistId"))
+        if playlist and any(item.get("channelId") == cid for item in playlist.get("items", [])):
+            blocked = True
+            break
+    if cache is not None:
+        cache[cid] = blocked
+    return blocked
+
+
+def due_stream_channel_ids(db, start=None, limit=None):
+    """Only persisted workspace channel documents are auto-revalidated.
+
+    Untouched catalog rows are deliberately excluded, so a background sweep
+    can never walk the worldwide catalog by itself.
+    """
+    start = start or engine.now()
+    ids = []
+    for row in db.execute("SELECT id,body FROM documents WHERE kind='channel'"):
+        try:
+            value = json.loads(row[1])
+        except (TypeError, ValueError):
+            continue
+        if any(reliability.is_due(source, start) for source in value.get("streams") or []):
+            ids.append(row[0])
+            if limit and len(ids) >= limit:
+                break
+    return ids
+
+
+def revalidation_backoff_active(db, now=None):
+    """Do not immediately recreate a revalidation job the user cancelled."""
+    now = now or engine.now()
+    row = db.execute("SELECT body FROM jobs WHERE "
+                     "json_extract(body,'$.type')='stream_revalidation' "
+                     "ORDER BY created DESC LIMIT 1").fetchone()
+    if not row:
+        return False
+    job = json.loads(row[0])
+    completed = reliability.parse_time(job.get("completedAt"))
+    if not completed:
+        return False
+    age = now - completed
+    if job.get("status") == "cancelled":
+        return age < timedelta(hours=1)
+    if job.get("status") == "failed":
+        return age < timedelta(minutes=15)
+    return False
+
+
+def check_streams(job, pairs, *, all_streams=False, select_working=False,
+                  test_alternatives=None, due_only=False, force=False):
+    if test_alternatives is None:
+        test_alternatives = all_streams
     targets = {}
     cancelled = job_cancelled(job["id"])
     cancellation.check(cancelled)
+    start = engine.now()
     with database() as db:
-        prefs = get(db, "settings", "user") or {}
+        prefs = reliability.preferences(get(db, "settings", "user") or {})
         for ch, item in pairs:
             cancellation.check(cancelled)
             if item.get("enabled") is False:
@@ -190,55 +318,101 @@ def check_streams(job, pairs, *, all_streams=False, select_working=False):
                 # alternatives from the exact same feed. Failed sources stay in
                 # the catalog; nothing is deleted automatically.
                 ordered = sorted(ch["streams"], key=lambda source: source["id"] != primary)
-                sources = ordered[:10]
+                sources = ordered[:MAX_ALTERNATIVE_STREAMS + 2]
+            elif due_only:
+                sources = [source for source in ch["streams"]
+                           if force or reliability.is_due(source, start)]
             else:
                 sources = [source for source in ch["streams"] if source["id"] in eligible]
             for source in sources:
                 targets[cid, source["id"]] = source
+
     timeout = max(2, min(int(prefs.get("streamValidationTimeoutSec", 8)), 30))
     concurrency = max(1, min(int(prefs.get("concurrentValidationLimit", 2)), 4))
     entries = list(targets.items())
-    with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        for step in range(0, len(entries), concurrency):
-            progress(job, "Checking media availability", step, len(entries))
-            batch = entries[step:step+concurrency]
-            futures = [executor.submit(probe, source, timeout) for _, source in batch]
-            for ((cid, sid), _), future in zip(batch, futures):
-                record_probe(cid, sid, future.result())
-    if select_working:
-        seen = set()
+
+    def run(batch_entries):
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            for step in range(0, len(batch_entries), concurrency):
+                progress(job, "Checking media availability", step, len(batch_entries))
+                batch = batch_entries[step:step + concurrency]
+                futures = [executor.submit(probe, source, timeout) for _, source in batch]
+                for ((cid, sid), _), future in zip(batch, futures):
+                    record_probe(cid, sid, future.result(), prefs)
+
+    run(entries)
+
+    if test_alternatives and not all_streams and entries:
+        # The selected source failed: try a bounded set of mirrors from the
+        # same feed so failover can be verified now instead of on publish.
+        tested = {key for key, _ in entries}
+        extras = {}
         with database() as db:
-            for (cid, _), _source in entries:
-                if cid in seen:
+            for cid in dict.fromkeys(key[0] for key, _ in entries):
+                current = channel(db, cid)
+                if not current or any(source.get("status") == "verified"
+                                      for source in current.get("streams") or []):
                     continue
-                seen.add(cid)
+                for source in reliability.ranked_streams(current):
+                    if (cid, source["id"]) in tested:
+                        continue
+                    extras[cid, source["id"]] = source
+                    tested.add((cid, source["id"]))
+                    if sum(1 for key in extras if key[0] == cid) >= MAX_ALTERNATIVE_STREAMS:
+                        break
+        if extras:
+            extra_entries = list(extras.items())
+            run(extra_entries)
+            entries.extend(extra_entries)
+
+    if select_working:
+        blocked_cache = {}
+        with database() as db:
+            for cid in dict.fromkeys(key[0] for key, _ in entries):
                 ch = channel(db, cid)
                 if not ch:
                     continue
-                selected = next((source for source in ch["streams"]
-                                 if source["id"] == ch["selectedStreamId"]), None)
+                selected = reliability.selected_stream(ch)
                 if selected and selected["status"] == "verified":
+                    ch.pop("pendingFailoverStreamId", None)
+                    put(db, "channel", ch)
                     continue
-                working = next((source for source in ch["streams"]
-                                if source["status"] == "verified"), None)
-                if working:
+                working = reliability.best_stream(ch, verified_only=True)
+                if not working:
+                    continue
+                if deployment_failover_blocked(db, cid, blocked_cache):
+                    # Keep the deployed URL stable. The verified alternative is
+                    # exposed for an explicit opt-in failover deployment refresh.
+                    ch["pendingFailoverStreamId"] = working["id"]
+                else:
                     ch["selectedStreamId"] = working["id"]
                     ch["streamStatus"] = "verified"
                     ch["lastValidatedAt"] = working.get("lastCheckedAt")
-                    put(db, "channel", ch)
+                    ch.pop("pendingFailoverStreamId", None)
+                put(db, "channel", ch)
     return entries
 
 
-def record_probe(cid, sid, result):
+def record_probe(cid, sid, result, prefs=None):
     with database() as db:
+        if not prefs or "workingHours" not in prefs:
+            prefs = reliability.preferences(get(db, "settings", "user") or {})
         ch = channel(db, cid)
         if not ch:
             return
         for source in ch["streams"]:
             if source["id"] == sid:
-                source.update(result, lastCheckedAt=result["checkedAt"])
-        if ch["selectedStreamId"] == sid:
-            ch.update(streamStatus=result["status"], lastValidatedAt=result["checkedAt"])
+                reliability.record_result(source, result, prefs)
+        selected = reliability.selected_stream(ch)
+        if ch.get("selectedStreamId") == sid:
+            ch.update(streamStatus=result.get("status", "unavailable"),
+                      lastValidatedAt=result.get("checkedAt") or timestamp())
+        elif selected:
+            ch["streamStatus"] = selected.get("status", "not_tested")
+        best = reliability.best_stream(ch)
+        if best:
+            ch["bestStreamId"] = best["id"]
+        ch["streamReliability"] = reliability.summary(ch)
         put(db, "channel", ch)
 
 
@@ -285,6 +459,9 @@ def discovery_summary(run):
     potential = sum(1 for result in results.values() if result.get("epgStatus") == "potential")
     missing = processed - verified_epg - potential
     cached = sum(1 for result in results.values() if result.get("cached"))
+    unstable = sum(1 for result in results.values() if result.get("unstable"))
+    failover = sum(1 for result in results.values() if result.get("failoverAvailable"))
+    revalidated = sum(1 for result in results.values() if result.get("revalidated"))
     batch_size = run.get("batchSize", 50)
     current_batch = min(run.get("currentIndex", 0) // batch_size + 1,
                         max(1, math.ceil(eligible / batch_size)))
@@ -313,6 +490,9 @@ def discovery_summary(run):
         "missingEpg": missing,
         "potentialEpg": potential,
         "cachedReused": cached,
+        "unstableStreams": unstable,
+        "failoverAvailable": failover,
+        "revalidatedStreams": revalidated,
         "remaining": remaining_feeds,
         "progress": round(100 * processed / eligible) if eligible else (100 if run.get("state") == "done" else 0),
         "provider": run.get("provider", ""),
@@ -324,6 +504,13 @@ def discovery_summary(run):
 
 
 def _stream_cached(ch, started):
+    source = reliability.selected_stream(ch)
+    if source and reliability.is_fresh(source, started):
+        return True
+    if source and (source.get("lastCheckedAt") or source.get("checkedAt")
+                   or source.get("nextValidationAt")):
+        return False
+    # Legacy channel documents may only carry the channel timestamp.
     if ch.get("streamStatus") != "verified":
         return False
     checked = ch.get("lastValidatedAt")
@@ -348,14 +535,28 @@ def _epg_cached(assessment, started):
 
 def _result_entry(ch, stream_verified, epg_status, provider, cached):
     epg_verified = epg_status == "verified"
+    selected = reliability.selected_stream(ch)
+    best = reliability.best_stream(ch)
+    source = best or selected or {}
+    stream_summary = reliability.summary(ch)
     return {
         "id": ch["id"],
         "name": ch.get("name", ""),
         "countryCode": ch.get("countryCode", ""),
         "countryFlag": ch.get("countryFlag", ""),
         "category": ch.get("category", ""),
-        "streamStatus": ch.get("streamStatus", "not_tested"),
+        "streamStatus": (selected or {}).get("status", ch.get("streamStatus", "not_tested")),
         "streamVerified": bool(stream_verified),
+        "selectedStreamVerified": bool(selected and selected.get("status") == "verified"),
+        "streamId": source.get("id", ""),
+        "selectedStreamId": ch.get("selectedStreamId", ""),
+        "failoverAvailable": bool(best and selected and best.get("id") != selected.get("id")),
+        "reliabilityScore": stream_summary["score"],
+        "latencyMs": stream_summary.get("latencyMs"),
+        "lastCheckedAt": stream_summary.get("lastCheckedAt"),
+        "nextValidationAt": stream_summary.get("nextValidationAt"),
+        "unstable": stream_summary["unstable"],
+        "revalidated": not cached,
         "epgStatus": epg_status,
         "epgVerified": bool(epg_verified),
         "bothVerified": bool(stream_verified and epg_verified),
@@ -411,10 +612,10 @@ def _process_discovery_batch(job, run, batch_ids, started):
             playable = []
             for ch, _ in pairs:
                 current = channel(db, ch["id"]) or ch
-                source = next((s for s in current["streams"]
-                               if s["id"] == current["selectedStreamId"]), None)
-                if (ch["id"] in cached_streams and current.get("streamStatus") == "verified") or (
-                        source and source["status"] == "verified"):
+                selected = reliability.selected_stream(current)
+                best = reliability.best_stream(current, verified_only=True)
+                selected_working = bool(selected and selected.get("status") == "verified")
+                if (ch["id"] in cached_streams and selected_working) or best:
                     playable.append((current, {}))
         refresh_schedules(job, playable, 3, started, provider_callback=provider_callback)
     else:
@@ -424,9 +625,9 @@ def _process_discovery_batch(job, run, batch_ids, started):
     with database() as db:
         for ch, _ in pairs:
             current = channel(db, ch["id"]) or ch
-            source = next((s for s in current["streams"]
-                           if s["id"] == current["selectedStreamId"]), None)
-            stream_verified = bool(source and source["status"] == "verified")
+            selected = reliability.selected_stream(current)
+            best = reliability.best_stream(current, verified_only=True)
+            stream_verified = bool(best)
             assessment = discovery.assess_epg(db, current, engine.now())
             cached = ch["id"] in cached_streams if kind == "find_working_channels" else False
             cached = cached or _epg_cached(assessment, started)
@@ -521,10 +722,13 @@ def process_due_scheduled(db=None):
             update(connection, job, status="cancelled", completedAt=timestamp())
         return True
     except Exception as exc:
-        LOG.warning("Scheduled refresh %s failed (%s)", job["id"], type(exc).__name__)
+        detail = provider_error_detail(exc)
+        LOG.warning("Scheduled refresh %s failed (%s)", job["id"], detail)
         with database() as connection:
-            update(connection, job, status="failed", summary=type(exc).__name__,
+            update(connection, job, status="failed",
+                   summary=str(exc) if isinstance(exc, ValueError) else detail,
                    completedAt=timestamp())
+            deployment_failure_backoff(connection, job)
         return True
     with database() as connection:
         update(connection, job, status="completed", progress=100, summary=result,
@@ -580,15 +784,25 @@ def resume_discovery(run_id):
     return run
 
 
-def selected_stream(ch, item):
+def selected_stream(ch, item, *, allow_failover=True):
     sources = {source["id"]: source for source in ch["streams"]}
-    primary = sources.get(item.get("preferredStreamId") or ch["selectedStreamId"])
-    if primary and primary["status"] not in {"unavailable", "timeout", "unsupported", "authentication_required"}:
+    primary = sources.get(item.get("preferredStreamId") or ch.get("selectedStreamId"))
+    if primary and primary.get("status") == "verified":
         return primary
-    for alternative in item.get("fallbackStreamIds", []):
-        source = sources.get(alternative)
-        if source and source["status"] == "verified":
-            return source
+    if primary and primary.get("status") not in FAILED_STREAM_STATUSES and not allow_failover:
+        return primary
+    candidates = sorted(
+        [source for source in ch["streams"]
+         if source.get("status") == "verified" and source is not primary],
+        key=reliability.rank_key)
+    if not allow_failover:
+        return primary
+    preferred = [sources[sid] for sid in item.get("fallbackStreamIds", []) if sid in sources]
+    verified_preferred = [source for source in preferred if source.get("status") == "verified"]
+    if verified_preferred:
+        return sorted(verified_preferred, key=reliability.rank_key)[0]
+    if candidates:
+        return candidates[0]
     return primary
 
 
@@ -605,7 +819,7 @@ def publish(job, deployment, playlist, pairs, start, failures):
             ch = channels[item["itemId"]]
             if item.get("enabled") is False:
                 continue
-            source = selected_stream(ch, item)
+            source = selected_stream(ch, item, allow_failover=bool(deployment.get("autoFailover")))
             if not source:
                 raise ValueError("An enabled playlist item lacks a selected stream")
             cid = item.get("publishedId") or item.get("sourceFeedId") or ch.get("sourceFeedId") or ch["id"]
@@ -652,7 +866,11 @@ def publish(job, deployment, playlist, pairs, start, failures):
                     and count["programmes"] < max(1, previous["programmes"] // 2))
             )
             if degraded:
-                raise ValueError("Provider failures reduced EPG coverage. Previous release retained.")
+                detail = "; ".join(sorted(failures)[:3])
+                if detail:
+                    raise ValueError(
+                        f"Provider failures reduced EPG coverage ({detail}). Previous release retained.")
+                raise ValueError("EPG coverage degraded. Previous release retained.")
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
                             playlist.get("folders", []), catalog_country_names(db),
                             playlist.get("organizationMode"))
@@ -670,7 +888,10 @@ def publish(job, deployment, playlist, pairs, start, failures):
                        versions=[snapshot, *current["versions"]][:12])
         put(db, "deployment", current)
         db.execute("DELETE FROM releases WHERE deployment=? AND version<=?", (did, version - 12))
-    return f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
+    result = f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
+    if failures:
+        result += ". Provider issues: " + "; ".join(sorted(failures)[:3])
+    return result
 
 
 def resolve_ids(db, args):
@@ -690,12 +911,22 @@ def execute(job):
         return f"Indexed {catalog.refresh(cancelled=cancelled)} feeds"
     if args.get("runId") and kind in {"find_working_channels", "channel_discovery"}:
         return run_discovery(job)
+    if kind == "stream_revalidation":
+        force = bool(args.get("force"))
+        with database() as db:
+            ids = args.get("ids") or due_stream_channel_ids(
+                db, engine.now(), limit=MAX_REVALIDATION_CHANNELS)
+            pairs = [(ch, {}) for cid in ids if (ch := channel(db, cid))]
+        entries = check_streams(job, pairs, all_streams=force, test_alternatives=True,
+                                due_only=not force, force=force, select_working=True)
+        return f"Revalidated {len(entries)} stream sources across {len(pairs)} feeds"
     if kind in {"stream_validation", "find_working_channels"}:
         with database() as db:
             ids = resolve_ids(db, args)
             pairs = [(ch, {}) for cid in ids if (ch := channel(db, cid))]
         entries = check_streams(job, pairs, all_streams=kind == "find_working_channels",
-                                select_working=kind == "find_working_channels")
+                                select_working=kind == "find_working_channels",
+                                test_alternatives=kind != "find_working_channels")
         if kind != "find_working_channels":
             return f"Checked {len(entries)} stream sources across {len(pairs)} feeds"
         start = engine.now()
@@ -704,9 +935,7 @@ def execute(job):
             for ch, _ in pairs:
                 cancellation.check(cancelled)
                 current = channel(db, ch["id"]) or ch
-                source = next((s for s in current["streams"]
-                               if s["id"] == current["selectedStreamId"]), None)
-                playable = bool(source and source["status"] == "verified")
+                playable = reliability.best_stream(current, verified_only=True) is not None
                 guide, _, _ = schedules.selected(db, current, {}, "automatic", start,
                                                  schedules.window(start, 3))
                 has_schedule = bool(guide) and (
@@ -743,7 +972,7 @@ def execute(job):
         if any(ch is None for ch, _ in pairs):
             raise ValueError("Playlist references a missing feed")
         if deployment["autoStreamUpdates"] and args.get("scheduled"):
-            check_streams(job, pairs)
+            check_streams(job, pairs, test_alternatives=True)
             with database() as db:
                 pairs = [(channel(db, ch["id"]), item) for ch, item in pairs]
         errors = []
@@ -772,6 +1001,10 @@ def schedule(db):
                 and not any(job["relatedId"] == dep["id"] for job in pending)):
             enqueue(db, "deployment_refresh", "Scheduled playlist refresh",
                     {"id": dep["id"], "scheduled": True}, dep["id"])
+    if (not any(job["type"] == "stream_revalidation" for job in pending)
+            and not revalidation_backoff_active(db)
+            and due_stream_channel_ids(db, limit=1)):
+        enqueue(db, "stream_revalidation", "Revalidate due streams", {"due": True})
 
 
 def recover_interrupted(db):
@@ -817,16 +1050,13 @@ def worker():
             with database() as db:
                 update(db, job, status="paused", detail="Paused by user", completedAt=timestamp())
         except Exception as exc:
-            LOG.warning("Job %s failed (%s)", job["id"], type(exc).__name__)
+            detail = provider_error_detail(exc)
+            LOG.warning("Job %s failed (%s)", job["id"], detail)
             with database() as db:
-                update(db, job, status="failed", summary=str(exc) if type(exc) is ValueError else type(exc).__name__,
+                update(db, job, status="failed",
+                       summary=str(exc) if isinstance(exc, ValueError) else detail,
                        completedAt=timestamp())
-                if job["type"] == "deployment_refresh":
-                    dep = get(db, "deployment", job["relatedId"])
-                    if dep and dep["status"] != "paused":
-                        dep.update(status="error", nextScheduledRefreshAt=(
-                            engine.now() + timedelta(minutes=30)).isoformat())
-                        put(db, "deployment", dep)
+                deployment_failure_backoff(db, job)
 
 
 if __name__ == "__main__":
