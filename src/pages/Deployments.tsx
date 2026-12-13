@@ -37,6 +37,7 @@ import {
   EpgDurationDays,
   PlaylistValidationReport,
   RefreshIntervalHours,
+  SelfHealingMode,
 } from '../types/iptv';
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
@@ -54,6 +55,7 @@ export const Deployments: React.FC = () => {
     createDeployment,
     updateDeployment,
     refreshDeploymentNow,
+    revalidateDeployment,
     syncDeploymentEpg,
     togglePauseDeployment,
     restoreDeploymentVersion,
@@ -74,6 +76,8 @@ export const Deployments: React.FC = () => {
   const [autoStreamUpdates, setAutoStreamUpdates] = useState(true);
   const [autoEpgUpdates, setAutoEpgUpdates] = useState(true);
   const [autoFailover, setAutoFailover] = useState(false);
+  const [selfHealingEnabled, setSelfHealingEnabled] = useState(false);
+  const [selfHealingMode, setSelfHealingMode] = useState<SelfHealingMode>('stream_epg');
   const [refreshIntervalHours, setRefreshIntervalHours] = useState<RefreshIntervalHours>(
     settings.autoRefreshIntervalHours
   );
@@ -111,6 +115,8 @@ export const Deployments: React.FC = () => {
           setAutoStreamUpdates(linked.autoStreamUpdates);
           setAutoEpgUpdates(linked.autoEpgUpdates);
           setAutoFailover(linked.autoFailover === true);
+          setSelfHealingEnabled(linked.selfHealingEnabled === true);
+          setSelfHealingMode(linked.selfHealingMode ?? 'stream_epg');
           setRefreshIntervalHours(linked.refreshIntervalHours);
           setEpgDurationDays(linked.epgDurationDays);
           setPreserveLastKnownGood(linked.preserveLastKnownGood);
@@ -151,6 +157,8 @@ export const Deployments: React.FC = () => {
     setAutoStreamUpdates(true);
     setAutoEpgUpdates(true);
     setAutoFailover(false);
+    setSelfHealingEnabled(false);
+    setSelfHealingMode('stream_epg');
     setRefreshIntervalHours(settings.autoRefreshIntervalHours);
     setEpgDurationDays(settings.defaultEpgDurationDays);
     setPreserveLastKnownGood(true);
@@ -169,6 +177,8 @@ export const Deployments: React.FC = () => {
     setAutoStreamUpdates(dep.autoStreamUpdates);
     setAutoEpgUpdates(dep.autoEpgUpdates);
     setAutoFailover(dep.autoFailover === true);
+    setSelfHealingEnabled(dep.selfHealingEnabled === true);
+    setSelfHealingMode(dep.selfHealingMode ?? 'stream_epg');
     setRefreshIntervalHours(dep.refreshIntervalHours);
     setEpgDurationDays(dep.epgDurationDays);
     setPreserveLastKnownGood(dep.preserveLastKnownGood);
@@ -214,6 +224,8 @@ export const Deployments: React.FC = () => {
         autoStreamUpdates,
         autoEpgUpdates,
         autoFailover,
+        selfHealingEnabled,
+        selfHealingMode,
         refreshIntervalHours,
         epgDurationDays,
         preserveLastKnownGood,
@@ -234,6 +246,8 @@ export const Deployments: React.FC = () => {
       autoStreamUpdates,
       autoEpgUpdates,
       autoFailover,
+      selfHealingEnabled,
+      selfHealingMode,
       refreshIntervalHours,
       epgDurationDays,
       preserveLastKnownGood,
@@ -345,6 +359,17 @@ export const Deployments: React.FC = () => {
               (j) => j.type === 'deployment_refresh' && j.relatedId === dep.id && j.status === 'running'
             );
             const linkedPlaylist = playlists.find((p) => p.id === dep.playlistId);
+            const healingStates = Object.values(dep.selfHealingState ?? {});
+            const excludedHealing = healingStates.filter(
+              (entry) => entry.state === 'excluded' || entry.state === 'recovering'
+            );
+            const pendingHealing = healingStates.filter((entry) => entry.state === 'pending');
+            const restoredHealing = [...(dep.selfHealingEvents ?? [])]
+              .filter((event) => event.event === 'restored')
+              .sort((a, b) => String(b.at).localeCompare(String(a.at)));
+            const configuredChannels = linkedPlaylist
+              ? linkedPlaylist.items.filter((item) => item.enabled !== false).length
+              : dep.channelCount;
 
             const urlRows: Array<{
               key: 'm3u' | 'xmltv' | 'xmltvGz' | 'health';
@@ -478,6 +503,92 @@ export const Deployments: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                {/* Self-Healing status */}
+                {dep.selfHealingEnabled && (
+                  <div className="px-6 py-4 border-b border-emerald-500/20 bg-emerald-500/5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Self-Healing enabled · {dep.selfHealingMode === 'stream' ? 'Stream only'
+                            : dep.selfHealingMode === 'epg' ? 'EPG only' : 'Stream + EPG'}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                          Last update: {dep.selfHealingUpdatedAt
+                            ? formatRelativeTime(dep.selfHealingUpdatedAt)
+                            : 'Waiting for first publication'}
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => revalidateDeployment(dep.id)}
+                        disabled={Boolean(refreshJob)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${refreshJob ? 'animate-spin' : ''}`} />
+                        <span>Revalidate excluded</span>
+                      </button>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5 text-center">
+                      {[
+                        ['Configured', configuredChannels],
+                        ['Published', dep.channelCount],
+                        ['Excluded', excludedHealing.length],
+                        ['Pending', pendingHealing.length],
+                        ['Restored', restoredHealing.length],
+                      ].map(([label, value]) => (
+                        <div key={label} className="rounded-lg bg-[var(--surface)]/70 border border-[var(--border)] px-2 py-2">
+                          <p className="text-[10px] uppercase tracking-wide text-[var(--muted)]">{label}</p>
+                          <p className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[var(--text)]">
+                            {value}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+
+                    {excludedHealing.length > 0 ? (
+                      <div className="mt-3">
+                        <p className="text-[11px] font-semibold text-neutral-700 dark:text-neutral-300">
+                          Temporarily excluded channels
+                        </p>
+                        <div className="mt-1.5 max-h-52 overflow-y-auto divide-y divide-neutral-200 dark:divide-[#2A3038] rounded-lg border border-neutral-200 dark:border-[#2A3038] bg-[var(--surface)]/60">
+                          {excludedHealing.map((entry) => (
+                            <div key={entry.itemId} className="px-3 py-2 text-[11px]">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="font-semibold text-neutral-800 dark:text-neutral-200">
+                                  {entry.channelName}
+                                </span>
+                                <span className={`font-medium ${
+                                  entry.state === 'recovering'
+                                    ? 'text-sky-600 dark:text-sky-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}>
+                                  {entry.state === 'recovering' ? 'Recovering' : 'Temporarily excluded'}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-neutral-500 dark:text-neutral-400">{entry.reason}</p>
+                              <p className="mt-0.5 font-mono text-[10px] text-neutral-400">
+                                Last success: {entry.lastSuccessAt ? formatRelativeTime(entry.lastSuccessAt) : 'never'}
+                                {' · '}Last retry: {entry.lastRetryAt ? formatRelativeTime(entry.lastRetryAt) : 'pending'}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="mt-3 text-[11px] text-neutral-500 dark:text-neutral-400">
+                        All saved channels are currently eligible for publication.
+                      </p>
+                    )}
+
+                    {restoredHealing.length > 0 && (
+                      <p className="mt-2 truncate text-[11px] text-emerald-700 dark:text-emerald-300">
+                        Recently restored: {restoredHealing.slice(0, 4).map((event) => event.name).join(', ')}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Live Refresh Progress Bar */}
                 {refreshJob && (
@@ -816,6 +927,57 @@ export const Deployments: React.FC = () => {
                       />
                     </label>
 
+                    <div className="rounded-xl border border-neutral-200 dark:border-[#2A3038] p-3 space-y-3">
+                      <label className="flex items-start justify-between gap-4 cursor-pointer">
+                        <div>
+                          <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                            Enable Self-Healing Playlist
+                          </p>
+                          <p className="text-xs text-neutral-500">
+                            Temporarily omit unhealthy channels from the published M3U/XMLTV while keeping
+                            them saved in your playlist. Permanent URLs never change.
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={selfHealingEnabled}
+                          onChange={(e) => setSelfHealingEnabled(e.target.checked)}
+                          className="mt-1 w-4 h-4 accent-emerald-600"
+                        />
+                      </label>
+                      {selfHealingEnabled && (
+                        <div>
+                          <p className="text-[11px] font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
+                            Availability policy
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                            {([
+                              ['stream', 'Stream only'],
+                              ['stream_epg', 'Stream + EPG'],
+                              ['epg', 'EPG only'],
+                            ] as const).map(([mode, label]) => (
+                              <button
+                                type="button"
+                                key={mode}
+                                onClick={() => setSelfHealingMode(mode)}
+                                className={`py-2 px-2 text-[11px] font-medium rounded-lg border transition-colors ${
+                                  selfHealingMode === mode
+                                    ? 'border-emerald-500 bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+                                    : 'border-neutral-200 dark:border-[#2A3038] text-neutral-600 dark:text-neutral-400'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="mt-2 text-[11px] text-neutral-500">
+                            Recommended: Stream + EPG. Channels recover automatically when their streams
+                            and/or guide data become usable again.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
                     <label className="flex items-start justify-between gap-4 cursor-pointer">
                       <div>
                         <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
@@ -982,6 +1144,13 @@ export const Deployments: React.FC = () => {
                     <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-400">
                       Source playlist: {selectedWizardPlaylist?.name} · Refresh every {refreshIntervalHours}h · {epgDurationDays}-day XMLTV guide
                     </p>
+                    {selfHealingEnabled && (
+                      <p className="mt-1 text-xs text-emerald-700 dark:text-emerald-300">
+                        Self-Healing: {selfHealingMode === 'stream' ? 'Stream only'
+                          : selfHealingMode === 'epg' ? 'EPG only' : 'Stream + EPG'} · unhealthy channels are
+                        temporarily omitted and restored automatically.
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-2 text-xs">

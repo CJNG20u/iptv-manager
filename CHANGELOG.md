@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — Self-Healing Playlist Publishing
+
+- Added optional per-deployment Self-Healing with Stream only, Stream + EPG and
+  EPG only policies. Existing deployments remain disabled by default.
+- Unhealthy channels are temporarily omitted from published M3U/XMLTV files but
+  remain in the saved playlist with their IDs, order, groups, logos, stream
+  selections and EPG mappings. Recovery restores the original position.
+- Reused adaptive stream reliability, alternative sources, EPG cache and
+  provider recovery. Stream exclusion requires repeated failed probes; EPG
+  provider outages remain pending rather than mass-excluding channels.
+- Added restart-safe exclusion state, transition events, recovery cooldown,
+  empty-playlist prevention, mass-exclusion/provider-outage safeguards and
+  manual revalidation through the existing deployment job.
+- Extended deployment and dashboard views with configured/published/excluded/
+  pending/restored counts and excluded-channel diagnostics.
+
 ## Unreleased — adaptive stream validation and opt-in failover
 
 - Added adaptive revalidation: verified streams every 24 hours, unstable streams

@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import bulk_epg, discovery, engine, reliability, schedules, security, store
+from . import bulk_epg, discovery, engine, reliability, schedules, security, self_healing, store
 from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, deployment_failover_blocked,
                    discovery_signature, discovery_summary, enqueue, pause_discovery,
                    record_probe, resume_discovery, selected_stream, update)
@@ -1282,8 +1282,9 @@ def save_deployment(did: str, value: dict):
         db.execute("BEGIN IMMEDIATE")
         old = get(db, "deployment", did)
         if old:
-            edits = {"name", "autoStreamUpdates", "autoEpgUpdates", "autoFailover", "refreshIntervalHours",
-                     "epgDurationDays", "accessTokenEnabled", "preserveLastKnownGood", "status"}
+            edits = {"name", "autoStreamUpdates", "autoEpgUpdates", "autoFailover",
+                     "refreshIntervalHours", "epgDurationDays", "accessTokenEnabled",
+                     "preserveLastKnownGood", "selfHealingEnabled", "selfHealingMode", "status"}
             dep = {**old, **{k:v for k,v in value.items() if k in edits}}
             if not get(db, "playlist", dep["playlistId"]) and dep["status"] != "paused":
                 raise HTTPException(409, "The source playlist was deleted")
@@ -1303,8 +1304,16 @@ def save_deployment(did: str, value: dict):
                    "channelCount": 0, "workingStreams": 0, "epgCoveragePct": 0, "lastRefreshedAt": "",
                    "nextScheduledRefreshAt": (engine.now()+timedelta(hours=12)).isoformat()}
             dep.setdefault("autoFailover", False)
+            dep["selfHealingEnabled"] = value.get("selfHealingEnabled", False)
+            dep["selfHealingMode"] = value.get("selfHealingMode", self_healing.DEFAULT_MODE)
+            dep["selfHealingState"] = {}
+            dep["selfHealingEvents"] = []
         if "autoFailover" in dep and type(dep["autoFailover"]) is not bool:
             raise HTTPException(422, "autoFailover must be true or false")
+        if dep.get("selfHealingEnabled") is not None and type(dep["selfHealingEnabled"]) is not bool:
+            raise HTTPException(422, "selfHealingEnabled must be true or false")
+        if dep.get("selfHealingMode", self_healing.DEFAULT_MODE) not in self_healing.MODES:
+            raise HTTPException(422, "Invalid Self-Healing mode")
         if dep.get("refreshIntervalHours") not in {6, 12, 24} or dep.get("epgDurationDays") not in {1, 3, 7}:
             raise HTTPException(422, "Invalid deployment refresh interval or guide duration")
         dep["updatedAt"] = timestamp()
@@ -1318,13 +1327,23 @@ def save_deployment(did: str, value: dict):
 
 
 @app.post(API + "/deployments/{did}/refresh")
-def refresh_deployment(did: str):
+def refresh_deployment(did: str, value: dict = Body(default={})):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         dep = require(db, "deployment", did)
         if not get(db, "playlist", dep["playlistId"]):
             raise HTTPException(409, "The source playlist was deleted")
-        return enqueue(db, "deployment_refresh", "Refresh playlist now", {"id": did}, did)
+        pending = db.execute("""SELECT body FROM jobs WHERE status IN ('queued','running')
+            AND json_extract(body,'$.relatedId')=? AND json_extract(body,'$.type')='deployment_refresh'
+            LIMIT 1""", (did,)).fetchone()
+        if pending:
+            return json.loads(pending[0])
+        args = {"id": did}
+        if value.get("revalidateStreams") is True:
+            args["revalidateStreams"] = True
+            return enqueue(db, "deployment_refresh",
+                           "Revalidate Self-Healing playlist", args, did)
+        return enqueue(db, "deployment_refresh", "Refresh playlist now", args, did)
 
 
 @app.post(API + "/deployments/{did}/sync-epg")

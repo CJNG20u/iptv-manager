@@ -370,6 +370,31 @@ export interface DeploymentVersion {
 
 export type RefreshIntervalHours = 6 | 12 | 24;
 export type EpgDurationDays = 1 | 3 | 7;
+export type SelfHealingMode = 'stream' | 'stream_epg' | 'epg';
+export type SelfHealingChannelState = 'active' | 'pending' | 'excluded' | 'recovering';
+
+export interface SelfHealingChannelStatus {
+  itemId: string;
+  channelId: string;
+  channelName: string;
+  state: SelfHealingChannelState;
+  reason: string;
+  excludedAt?: string;
+  restoredAt?: string;
+  lastSuccessAt?: string;
+  lastRetryAt?: string;
+  lastEvaluatedAt?: string;
+  streamStatus?: string;
+  epgStatus?: string;
+}
+
+export interface SelfHealingEvent {
+  itemId: string;
+  name: string;
+  event: 'excluded' | 'restored';
+  reason: string;
+  at: string;
+}
 
 export interface Deployment {
   id: string;
@@ -382,6 +407,11 @@ export interface Deployment {
   refreshIntervalHours: RefreshIntervalHours;
   epgDurationDays: EpgDurationDays;
   preserveLastKnownGood: boolean;
+  selfHealingEnabled?: boolean;
+  selfHealingMode?: SelfHealingMode;
+  selfHealingState?: Record<string, SelfHealingChannelStatus>;
+  selfHealingEvents?: SelfHealingEvent[];
+  selfHealingUpdatedAt?: string;
   accessTokenEnabled: boolean;
   accessToken: string;
   status: 'active' | 'paused' | 'refreshing' | 'error';

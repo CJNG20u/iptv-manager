@@ -233,6 +233,7 @@ interface AppContextValue {
   ) => Promise<boolean>;
   updateDeployment: (deploymentId: string, patch: Partial<Deployment>) => Promise<boolean>;
   refreshDeploymentNow: (deploymentId: string) => void;
+  revalidateDeployment: (deploymentId: string) => void;
   togglePauseDeployment: (deploymentId: string) => void;
   restoreDeploymentVersion: (deploymentId: string, versionId: string) => void;
   deleteDeployment: (deploymentId: string) => void;
@@ -775,6 +776,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }),
     createDeployment, updateDeployment,
     refreshDeploymentNow: id => mutate(() => request(`/deployments/${id}/refresh`, 'POST', {})),
+    revalidateDeployment: id => mutate(() => request(`/deployments/${id}/refresh`, 'POST', {
+      revalidateStreams: true,
+    })),
     togglePauseDeployment: id => {
       const dep = stateRef.current.deployments.find(d => d.id === id);
       if (dep) void updateDeployment(id, { status: dep.status === 'paused' ? 'active' : 'paused' });

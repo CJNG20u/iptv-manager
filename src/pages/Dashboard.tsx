@@ -397,6 +397,14 @@ export const Dashboard: React.FC = () => {
                         <span className={linkedDeployment ? 'font-medium text-[var(--success)]' : 'text-[var(--muted)]'}>
                           {linkedDeployment ? `Deployed (${linkedDeployment.status})` : 'Draft'}
                         </span>
+                        {linkedDeployment?.selfHealingEnabled && (
+                          <>
+                            <span>·</span>
+                            <span className="font-medium text-[var(--primary)]">
+                              Self-Healing {linkedDeployment.channelCount}/{playlistStats.total}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-3">

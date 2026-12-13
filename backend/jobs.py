@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from threading import Thread
 
-from . import bulk_epg, cancellation, catalog, discovery, engine, reliability, schedules
+from . import bulk_epg, cancellation, catalog, discovery, engine, reliability, schedules, self_healing
 from .cancellation import JobCancelled as Cancelled
 from .playlist_folders import catalog_country_names, ordered_items
 from .playlist import render
@@ -891,27 +891,66 @@ def selected_stream(ch, item, *, allow_failover=True):
 def publish(job, deployment, playlist, pairs, start, failures):
     did = deployment["id"]
     day_count = deployment["epgDurationDays"]
+    enabled, mode = self_healing.configuration(deployment)
+    prior_state = deployment.get("selfHealingState") or {}
+    item_ids = {item["itemId"] for item in playlist["items"]}
+    state = {item_id: value for item_id, value in prior_state.items() if item_id in item_ids}
+    events = list(deployment.get("selfHealingEvents") or [])
     entries = []
     metrics = defaultdict(lambda: defaultdict(int))
     ids = set()
     required_epg = set(job.get("args", {}).get("requiredEpgItems", []))
+    configured = excluded = pending = recovering = restored = 0
+    changed_events = []
     with database() as db:
         channels = {item["itemId"]: ch for ch, item in pairs}
         for item in ordered_items([item for _, item in pairs], playlist.get("folders", [])):
             ch = channels[item["itemId"]]
             if item.get("enabled") is False:
                 continue
-            source = selected_stream(ch, item, allow_failover=bool(deployment.get("autoFailover")))
+            configured += 1
+            source = selected_stream(
+                ch, item, allow_failover=True if enabled else bool(deployment.get("autoFailover")))
+            if enabled and not source:
+                source = (ch.get("streams") or [None])[0]
+            guide, provider, fetched = schedules.selected(
+                db, ch, item, playlist.get("epgMatchingMode", "automatic"), start,
+                schedules.window(start, day_count))
+            if enabled:
+                decision = self_healing.evaluate(
+                    ch, source, guide, start, bool(failures), mode, fetched or "")
+                name = item.get("customName") or ch.get("name") or item["itemId"]
+                entry, include, event = self_healing.transition(
+                    prior_state.get(item["itemId"]), decision, start, item["itemId"], name)
+                entry.update(itemId=item["itemId"], channelId=ch["id"], channelName=name)
+                state[item["itemId"]] = entry
+                if event:
+                    events.append(event)
+                    changed_events.append(event)
+                    if event["event"] == "restored":
+                        restored += 1
+                if include:
+                    if entry["state"] == self_healing.PENDING:
+                        pending += 1
+                    if item["itemId"] in required_epg and not guide:
+                        raise ValueError(
+                            "An added feed no longer has usable EPG. Previous release retained.")
+                else:
+                    excluded += 1
+                    if entry["state"] == self_healing.RECOVERING:
+                        recovering += 1
+                    continue
+            else:
+                if not source:
+                    raise ValueError("An enabled playlist item lacks a selected stream")
+                if item["itemId"] in required_epg and not guide:
+                    raise ValueError("An added feed no longer has usable EPG. Previous release retained.")
             if not source:
                 raise ValueError("An enabled playlist item lacks a selected stream")
             cid = item.get("publishedId") or item.get("sourceFeedId") or ch.get("sourceFeedId") or ch["id"]
             if cid in ids:
                 cid = f"{cid}~{item['itemId']}"
             ids.add(cid)
-            guide, provider, fetched = schedules.selected(
-                db, ch, item, playlist.get("epgMatchingMode", "automatic"), start, schedules.window(start, day_count))
-            if item["itemId"] in required_epg and not guide:
-                raise ValueError("An added feed no longer has usable EPG. Previous release retained.")
             counts = dict(channels=1, mapped=bool(schedules.mappings(ch.get("sourceFeedId") or ch["id"])),
                           covered=bool(guide), current=engine.has_current_programme(guide, start),
                           upcoming=any(slot > start for slot in guide),
@@ -923,6 +962,11 @@ def publish(job, deployment, playlist, pairs, start, failures):
                 for key, value in counts.items():
                     metrics[group][key] += value
             entries.append((item, ch, cid, source, guide))
+        if enabled:
+            guard = self_healing.publication_guard(
+                configured, len(entries), excluded, bool(failures))
+            if guard:
+                raise ValueError(guard)
         db.execute("BEGIN IMMEDIATE")
         current = get(db, "deployment", did)
         if not current or db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] == "cancelled":
@@ -952,8 +996,14 @@ def publish(job, deployment, playlist, pairs, start, failures):
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
                             playlist.get("folders", []), catalog_country_names(db),
                             playlist.get("organizationMode"))
+        healing = dict(enabled=enabled, mode=mode if enabled else "",
+                       configuredChannels=configured, publishedChannels=count["channels"],
+                       excludedChannels=excluded, pendingChannels=pending,
+                       recoveringChannels=recovering, restoredChannels=restored,
+                       updatedAt=start.isoformat())
         health = dict(coverage=dict(count), byCountry={k: dict(v) for k, v in metrics.items() if k != "total"},
-                      providerFailures=failures, measuredAt=start.isoformat(), compressedGuideBytes=len(guide))
+                      providerFailures=failures, measuredAt=start.isoformat(),
+                      compressedGuideBytes=len(guide), selfHealing=healing)
         percentage = round(100 * count["covered"] / max(1, count["channels"]))
         snapshot = dict(versionId=str(version), versionNumber=version, createdAt=timestamp(),
                         channelCount=count["channels"], epgCoveragePct=percentage,
@@ -964,9 +1014,19 @@ def publish(job, deployment, playlist, pairs, start, failures):
                            "paused" if current["status"] == "paused" else "active"),
                        nextScheduledRefreshAt=(engine.now() + timedelta(hours=current["refreshIntervalHours"])).isoformat(),
                        versions=[snapshot, *current["versions"]][:12])
+        if enabled:
+            current.update(selfHealingState=state, selfHealingEvents=events[-20:],
+                           selfHealingUpdatedAt=start.isoformat())
         put(db, "deployment", current)
         db.execute("DELETE FROM releases WHERE deployment=? AND version<=?", (did, version - 12))
     result = f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
+    if enabled:
+        result += (f". Self-Healing: {count['channels']}/{configured} configured channels published, "
+                   f"{excluded} excluded, {pending} pending verification")
+        if changed_events:
+            result += ". " + "; ".join(
+                f"{event['event'].capitalize()} {event['name']} ({event['reason']})"
+                for event in changed_events[:5])
     if failures:
         result += ". Provider issues: " + "; ".join(sorted(failures)[:3])
     return result
@@ -1049,7 +1109,8 @@ def execute(job):
             pairs = [(channel(db, item["channelId"]), item) for item in playlist["items"]]
         if any(ch is None for ch, _ in pairs):
             raise ValueError("Playlist references a missing feed")
-        if deployment["autoStreamUpdates"] and args.get("scheduled"):
+        if args.get("revalidateStreams") or (
+                deployment["autoStreamUpdates"] and args.get("scheduled")):
             check_streams(job, pairs, test_alternatives=True)
             with database() as db:
                 pairs = [(channel(db, ch["id"]), item) for ch, item in pairs]
@@ -1075,7 +1136,8 @@ def schedule(db):
         enqueue(db, "catalog_refresh", "Refresh IPTV-org catalogs", {})
     for dep in collect(db, "deployment"):
         if (dep["status"] in {"active", "error"} and dep["nextScheduledRefreshAt"] <= timestamp()
-                and (dep["autoEpgUpdates"] or dep["autoStreamUpdates"])
+                and (dep["autoEpgUpdates"] or dep["autoStreamUpdates"]
+                     or dep.get("selfHealingEnabled") is True)
                 and not any(job["relatedId"] == dep["id"] for job in pending)):
             enqueue(db, "deployment_refresh", "Scheduled playlist refresh",
                     {"id": dep["id"], "scheduled": True}, dep["id"])
