@@ -14,6 +14,7 @@ import { reconcileRows } from '../services/liveRefresh';
 import { useLiveRefresh } from '../services/useLiveRefresh';
 import { usePreference } from '../services/preferences';
 import { useApp } from '../context/AppContext';
+import { ReliabilityIndicator } from './ChannelVisuals';
 import {
   BackgroundJob,
   DiscoveryResult,
@@ -221,7 +222,7 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      <div className="px-5 py-4 grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3 text-xs">
+      <div className="px-5 py-4 grid grid-cols-2 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-10 gap-3 text-xs">
         <div>
           <p className="text-neutral-500 dark:text-neutral-400">Eligible</p>
           <p className="mt-1 font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
@@ -274,6 +275,18 @@ export const DiscoveryResultsPanel: React.FC<Props> = ({
           <p className="text-neutral-500 dark:text-neutral-400">Cached reused</p>
           <p className="mt-1 font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
             {discovery.cachedReused.toLocaleString()}
+          </p>
+        </div>
+        <div>
+          <p className="text-neutral-500 dark:text-neutral-400">Revalidated</p>
+          <p className="mt-1 font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
+            {(discovery.revalidatedStreams ?? 0).toLocaleString()}
+          </p>
+        </div>
+        <div>
+          <p className="text-neutral-500 dark:text-neutral-400">Alt available</p>
+          <p className="mt-1 font-mono tabular-nums text-neutral-900 dark:text-neutral-100">
+            {(discovery.failoverAvailable ?? 0).toLocaleString()}
           </p>
         </div>
       </div>
@@ -440,6 +453,12 @@ const ResultRows = React.memo(function ResultRows({ results, selected, toggle }:
               {result.bothVerified && (
                 <span className="text-emerald-700 dark:text-emerald-400">Verified</span>
               )}
+              {result.failoverAvailable && (
+                <span className="text-sky-700 dark:text-sky-400" title="A verified alternative stream exists">
+                  Alt ready
+                </span>
+              )}
+              <ReliabilityIndicator score={result.reliabilityScore} unstable={result.unstable} />
             </div>
           </div>
         );

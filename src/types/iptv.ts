@@ -149,6 +149,30 @@ export interface StreamSource {
   latencyMs?: number;
   lastCheckedAt?: string;
   errorMessage?: string;
+  // Additive adaptive-validation telemetry persisted by the worker.
+  successCount?: number;
+  failureCount?: number;
+  consecutiveFailures?: number;
+  reliabilityScore?: number;
+  lastSuccessAt?: string;
+  lastFailureAt?: string;
+  nextValidationAt?: string;
+  validationIntervalHours?: number;
+}
+
+export interface StreamReliability {
+  score: number;
+  status: StreamStatus;
+  successes: number;
+  failures: number;
+  consecutiveFailures: number;
+  latencyMs?: number | null;
+  lastCheckedAt?: string | null;
+  nextValidationAt?: string | null;
+  unstable: boolean;
+  verifiedStreams: number;
+  sourceCount: number;
+  bestStreamId?: string | null;
 }
 
 export interface EpgProviderMatch {
@@ -221,6 +245,8 @@ export interface Channel {
   epgVerificationReason?: string | null;
   selectedStreamId: string;
   streams: StreamSource[];
+  streamReliability?: StreamReliability;
+  bestStreamId?: string;
   selectedEpgProviderId: string | null;
   epgProviders: EpgProviderMatch[];
   xmltvChannelId: string;
@@ -352,6 +378,7 @@ export interface Deployment {
   slug: string;
   autoStreamUpdates: boolean;
   autoEpgUpdates: boolean;
+  autoFailover?: boolean;
   refreshIntervalHours: RefreshIntervalHours;
   epgDurationDays: EpgDurationDays;
   preserveLastKnownGood: boolean;
@@ -373,6 +400,7 @@ export interface Deployment {
 export type JobType =
   | 'channel_discovery'
   | 'stream_validation'
+  | 'stream_revalidation'
   | 'find_working_channels'
   | 'epg_retrieval'
   | 'deployment_refresh'
@@ -431,6 +459,9 @@ export interface DiscoverySummary {
   missingEpg: number;
   potentialEpg?: number;
   cachedReused: number;
+  unstableStreams?: number;
+  failoverAvailable?: number;
+  revalidatedStreams?: number;
   remaining: number;
   progress: number;
   provider: string;
@@ -461,6 +492,16 @@ export interface DiscoveryResult {
   category: string;
   streamStatus: StreamStatus;
   streamVerified: boolean;
+  selectedStreamVerified?: boolean;
+  streamId?: string;
+  selectedStreamId?: string;
+  failoverAvailable?: boolean;
+  reliabilityScore?: number;
+  latencyMs?: number | null;
+  lastCheckedAt?: string | null;
+  nextValidationAt?: string | null;
+  unstable?: boolean;
+  revalidated?: boolean;
   epgStatus: EpgStatus;
   epgVerified: boolean;
   bothVerified: boolean;
@@ -506,6 +547,10 @@ export interface AppSettings {
   autoRefreshIntervalHours: RefreshIntervalHours;
   streamValidationTimeoutSec: number;
   concurrentValidationLimit: number;
+  streamRevalidateWorkingHours: number;
+  streamRevalidateUnstableHours: number;
+  streamFailedBackoffMinutes: number;
+  streamFailedBackoffMaxHours: number;
   includeInternationalFeeds: boolean;
   epgMatchingMode: EpgMatchingMode;
   authEnabled: boolean;

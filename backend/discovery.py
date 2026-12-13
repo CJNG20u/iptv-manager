@@ -5,7 +5,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from . import bulk_epg, engine, schedules, store
+from . import bulk_epg, engine, reliability, schedules, store
 from .store import channel, collect, get
 
 EPG_FILTERS = {"potential", "verified", "has_epg", "partial", "missing", "not_tested"}
@@ -153,8 +153,11 @@ def workspace_epg_channel(db, ch, assessment):
                                   config.get("customXmltvUrl", "") if provider == "custom" else "")
                if provider and key else None)
     provider_name = schedules.provider_name(db, provider)
+    stream_reliability = reliability.summary(ch)
     return {
         **ch,
+        "streamReliability": stream_reliability,
+        "bestStreamId": stream_reliability["bestStreamId"],
         "epgStatus": assessment.status,
         "epgClassification": classification(assessment.schedule, start, config),
         "epgVerificationReason": None,
@@ -290,7 +293,10 @@ def with_epg(db, ch, start, assessment=None):
                   if config.get("approved") and not config.get("removed") else
                   "A possible EPG mapping exists, but no usable programmes were verified."
                   if status == "potential" else "No usable EPG source is mapped to this feed.")
+    reliability_summary = reliability.summary(ch)
     return {**ch, "epgStatus": status, "epgClassification": classification(schedule, start, config),
+            "streamReliability": reliability_summary,
+            "bestStreamId": reliability_summary["bestStreamId"],
             "epgVerificationReason": reason, "potentialEpg": status == "potential", "xmltvChannelId": feed,
             "epgIssue": "none" if full_dates else "incomplete_gaps" if schedule else "missing",
             "scheduleDurationHours": hours, "selectedEpgProviderId": full_id,

@@ -300,7 +300,10 @@ def refresh(source):
                                          else min(options["intervalHours"] * 3600, 900 * 2 ** source["failures"])),
                  sid, lease))
         purge(sid, lease)
-        LOG.warning("Bulk EPG source %s failed: %s", sid, type(error).__name__)
+        detail = " ".join(str(error).split())
+        detail = re.sub(r"https?://\S+", "<source>", detail)[:200]
+        LOG.warning("Bulk EPG source %s failed: %s%s", sid, type(error).__name__,
+                    f": {detail}" if detail else "")
         return False
     if status == 200:
         purge(sid, source["previous_generation"] if published else lease)

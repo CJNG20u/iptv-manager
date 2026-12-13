@@ -19,7 +19,7 @@ import {
 import { useApp } from '../context/AppContext';
 import { EpgCoverageDashboard } from '../components/EpgCoverageDashboard';
 import { WorkspaceEpgPlaylistModal } from '../components/WorkspaceEpgPlaylistModal';
-import { formatRelativeTime } from '../components/ChannelVisuals';
+import { ReliabilityIndicator, formatRelativeTime } from '../components/ChannelVisuals';
 import { computePlaylistStats } from '../services/playlistSerializer';
 
 const MetricCard: React.FC<{
@@ -80,6 +80,7 @@ export const Dashboard: React.FC = () => {
     openDeployWizardForPlaylist,
     runFindMissingEpgJob,
     runBulkStreamValidation,
+    runStreamRevalidation,
     cancelJob,
   } = useApp();
 
@@ -98,10 +99,19 @@ export const Dashboard: React.FC = () => {
     const workingStreams = channels.filter((channel) => channel.streamStatus === 'verified').length;
     const unavailableStreams = channels.filter((channel) => channel.streamStatus === 'unavailable').length;
     const untestedStreams = channels.filter((channel) => channel.streamStatus === 'not_tested').length;
+    const reliabilityScores = channels
+      .filter((channel) => channel.streamReliability?.status === 'verified')
+      .map((channel) => channel.streamReliability?.score)
+      .filter((value): value is number => typeof value === 'number');
+    const averageReliability = reliabilityScores.length
+      ? Math.round(reliabilityScores.reduce((sum, value) => sum + value, 0) / reliabilityScores.length)
+      : null;
+    const unstableStreams = channels.filter((channel) => channel.streamReliability?.unstable).length;
     const activeDeployments = deployments.filter((deployment) => deployment.status === 'active').length;
     return {
       totalChannels, countriesCount, verifiedEpg, partialEpg, missingEpg, potentialEpg,
-      channelsWithEpg, overallEpgCoverage, workingStreams, unavailableStreams, untestedStreams, activeDeployments,
+      channelsWithEpg, overallEpgCoverage, workingStreams, unavailableStreams, untestedStreams,
+      averageReliability, unstableStreams, activeDeployments,
     };
   }, [channels, deployments]);
 
@@ -160,6 +170,14 @@ export const Dashboard: React.FC = () => {
           >
             <RefreshCw className="h-4 w-4 text-[var(--secondary)]" />
             <span>Test Streams</span>
+          </button>
+          <button
+            onClick={() => runStreamRevalidation(channels.map((channel) => channel.id), 'Force Recheck Workspace Streams')}
+            disabled={channels.length === 0}
+            className="btn-secondary"
+          >
+            <Activity className="h-4 w-4 text-[var(--success)]" />
+            <span>Force Recheck</span>
           </button>
           <button onClick={() => openDeployWizardForPlaylist(playlists[0]?.id ?? '')} className="btn-secondary">
             <Rocket className="h-4 w-4 text-[var(--accent)]" />
@@ -224,7 +242,7 @@ export const Dashboard: React.FC = () => {
           icon={Wifi}
           label="Stream health"
           value={<>{stateReady ? stats.workingStreams.toLocaleString() : '—'}<span className="ml-1 text-sm font-normal text-[var(--muted)]">/{stateReady ? stats.totalChannels.toLocaleString() : '—'}</span></>}
-          detail={<><span className="text-[var(--success)]">{stats.workingStreams} working</span><span className="mx-1 text-[var(--border-strong)]">·</span><span className="text-[var(--danger)]">{stats.unavailableStreams} down</span></>}
+          detail={<><span className="text-[var(--success)]">{stats.workingStreams} working</span><span className="mx-1 text-[var(--border-strong)]">·</span><span className="text-[var(--danger)]">{stats.unavailableStreams} down</span>{stats.averageReliability !== null && <><span className="mx-1 text-[var(--border-strong)]">·</span><ReliabilityIndicator score={stats.averageReliability} unstable={stats.unstableStreams > 0} label="average reliability" /></>}</>}
           accent="success"
         />
         <MetricCard

@@ -35,9 +35,12 @@ Container recreation preserves both named volumes. Avoid
 ## Settings in the UI
 
 Settings stored in the database are merged with environment defaults. The UI
-controls stream validation timeout (2–30 s), probe concurrency (1–4), EPG
-duration, refresh interval, the externally reachable base URL used in copied
-playlist links, and default catalog filters.
+controls stream validation timeout (2–30 s), probe concurrency (1–4), adaptive
+recheck intervals for verified/unstable streams, the failed-stream backoff base,
+EPG duration, refresh interval, the externally reachable base URL used in copied
+playlist links, and default catalog filters. See
+[docs/stream-validation.md](stream-validation.md) for the adaptive cadence and
+opt-in deployment failover rules.
 
 ## Reverse proxies
 

@@ -1,11 +1,15 @@
-"""Bounded HTTP reads with DNS checks and address pinning on every redirect."""
+"""Bounded HTTP reads with DNS checks, address pinning and transient retries."""
 import http.client
 import ipaddress
 import os
 import socket
 import ssl
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urljoin, urlsplit
+
+MAX_ATTEMPTS = 3
+RETRY_BASE_SECONDS = 0.4
+RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
 
 class FetchError(ValueError):
@@ -37,8 +41,42 @@ def endpoint(url, *, public_only=False):
         raise FetchError("Invalid or unresolved HTTP source") from None
 
 
+def _retryable(error, deadline):
+    """Only transient transport failures and temporary HTTP statuses are retried."""
+    if monotonic() >= deadline:
+        return False
+    if isinstance(error, FetchError):
+        if error.status in RETRYABLE_STATUS:
+            return True
+        if error.status is None:
+            message = str(error).casefold()
+            return "incomplete" in message or "unresolved" in message
+        return False
+    return isinstance(error, (http.client.IncompleteRead, ConnectionError,
+                              socket.timeout, TimeoutError))
+
+
+def _pause(attempt, deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return False
+    sleep(min(RETRY_BASE_SECONDS * 2 ** attempt, remaining))
+    return True
+
+
 def download(url, limit=16 * 1024 * 1024, *, timeout=15, prefix=False):
     deadline = monotonic() + timeout
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            return _download_once(url, limit, deadline, prefix)
+        except Exception as error:
+            if attempt + 1 >= MAX_ATTEMPTS or not _retryable(error, deadline):
+                raise
+            _pause(attempt, deadline)
+    raise FetchError("Source download failed")
+
+
+def _download_once(url, limit, deadline, prefix):
     for _ in range(5):
         parts, port, address = endpoint(url)
         remaining = deadline - monotonic()
@@ -78,8 +116,25 @@ def download(url, limit=16 * 1024 * 1024, *, timeout=15, prefix=False):
 
 
 def download_file(url, output, *, limit, timeout, validators=None):
-    """Stream a complete response into a caller-owned file, pinning each redirect."""
+    """Stream a complete response into a caller-owned file, pinning each redirect.
+
+    A truncated or reset response is retried from the start of the file so a
+    caller never hashes or parses a mixture of two provider responses.
+    """
     deadline = monotonic() + timeout
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            output.seek(0)
+            output.truncate(0)
+            return _download_file_once(url, output, limit, deadline, validators)
+        except Exception as error:
+            if attempt + 1 >= MAX_ATTEMPTS or not _retryable(error, deadline):
+                raise
+            _pause(attempt, deadline)
+    raise FetchError("XMLTV download failed")
+
+
+def _download_file_once(url, output, limit, deadline, validators):
     for _ in range(5):
         parts, port, address = endpoint(url, public_only=True)
         remaining = deadline - monotonic()

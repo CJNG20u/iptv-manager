@@ -170,6 +170,7 @@ interface AppContextValue {
 
   // Bulk background jobs (continue running across page switches)
   runBulkStreamValidation: (channelIds: string[], label?: string, filters?: Record<string, unknown>) => string;
+  runStreamRevalidation: (channelIds: string[], label?: string) => string;
   runFindMissingEpgJob: (channelIds?: string[], label?: string, filters?: Record<string, unknown>) => string;
   runDiscoverChannelsWithEpgJob: (countryCodes: string[], category?: string, filters?: Record<string, unknown>, label?: string, batchSize?: number, exhaustive?: boolean) => string;
   runFindWorkingChannelsWithEpg: (filters: Record<string, unknown>, label?: string, channelIds?: string[], batchSize?: number, exhaustive?: boolean) => string;
@@ -296,6 +297,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     theme: 'midnight', apiMode: 'backend', apiBasePath: '/api/v1', serverBaseUrl: window.location.origin,
     defaultCountryCode: '', defaultLanguage: 'All', defaultEpgDurationDays: 3,
     autoRefreshIntervalHours: 12, streamValidationTimeoutSec: 8, concurrentValidationLimit: 2,
+    streamRevalidateWorkingHours: 24, streamRevalidateUnstableHours: 6,
+    streamFailedBackoffMinutes: 60, streamFailedBackoffMaxHours: 24,
     includeInternationalFeeds: false,
     epgMatchingMode: 'automatic', authEnabled: false, authUsername: 'admin',
     epgProviders: [], lastAutoRefreshAt: '', nextScheduledRefreshAt: '',
@@ -727,6 +730,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     runBulkStreamValidation: (ids, title = 'Validate streams', filters) => startJob(
       'stream_validation', title, filters ? { ids, filters } : { ids }),
+    runStreamRevalidation: (ids, title = 'Force stream recheck') => startJob(
+      'stream_revalidation', title, { ids, force: true }),
     runFindMissingEpgJob: (ids = channels.map(c => c.id), title = 'Retrieve EPG', filters) => startJob(
       'epg_retrieval', title, filters ? { ids, filters } : { ids }),
     runDiscoverChannelsWithEpgJob: (countries, category, filters, label = 'Find channels with EPG',

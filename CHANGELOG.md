@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — adaptive stream validation and opt-in failover
+
+- Added adaptive revalidation: verified streams every 24 hours, unstable streams
+  every 6 hours, and failed streams with exponential backoff (60 minutes by
+  default, capped at 24 hours). Intervals are configurable in Settings.
+- Added per-stream success/failure counters, latency, last checked time and a
+  bounded 0–100 reliability score, plus compact dashboard/channel indicators.
+- Added bounded alternative-stream probing within the same channel and reliable
+  source ranking. Deployed playlist failover is opt-in per deployment; existing
+  deployments keep their published URLs until enabled.
+- Added stale-stream revalidation before verified Workspace additions, with
+  alternative selection and a 409 rejection when no verified source remains.
+- Added a persistent `stream_revalidation` job for due workspace channels only,
+  never the worldwide catalog, and a **Force Recheck** dashboard action.
+- Preserved EPG overrides, XMLTV settings, schedules, playlists, releases,
+  tokens and PWA behavior. Stream telemetry is additive JSON; no destructive
+  migration is required.
+- Added tests for adaptive caching, failover opt-in, EPG preservation,
+  multi-country discovery, duplicate prevention and restart recovery.
+
 ## Unreleased — installable PWA dashboard
 
 - Added a root-scoped web manifest with IPTV Manager branding, 192/512 and
