@@ -27,7 +27,7 @@ def unpack(payload):
 
 
 def identity(site, key, feed, url=""):
-    return hashlib.sha256(json.dumps([site, key, feed, url]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([site, key, feed, url], sort_keys=True).encode()).hexdigest()
 
 
 @lru_cache(maxsize=1)
@@ -117,6 +117,13 @@ def programme(feed, entry, provider):
                 description=entry.findtext("desc", ""), category=entry.findtext("category", ""),
                 startTime=start.isoformat(), endTime=end.isoformat(),
                 durationMin=(end-start).total_seconds() / 60, providerName=provider)
+
+
+def timeline(cid, guide, primary, lookup):
+    origins = getattr(guide, "origins", {})
+    names = {site: lookup(site) for site in {primary, *(site for site, _, _ in origins.values())}}
+    return [programme(cid, guide[slot], names[origins[slot][0] if slot in origins else primary])
+            for slot in sorted(guide)]
 
 
 def candidates(db, ch, start, days=3, query="", manual=False):
@@ -239,10 +246,10 @@ def provider_name(db, site):
     return site
 
 
-def requested_mapping(db, ch, config, start, end):
-    """Check the selected source itself, without accepting an automatic fallback."""
+def requested_identity(ch, config):
+    """Resolve the configured provider and its channel ID without reading a guide."""
     if not config.get("approved") or config.get("removed"):
-        return {}, None, None, None
+        return None, None
     feed = ch.get("sourceFeedId") or ch["id"]
     site = config.get("providerId") or ""
     key = config.get("providerChannelId")
@@ -252,13 +259,23 @@ def requested_mapping(db, ch, config, start, end):
         site, key = "custom", config["exactXmltvId"]
     elif site.startswith("bulk:"):
         if not key or primary != identity(site, key, feed):
-            return {}, None, None, None
+            return None, None
     else:
         match = next(((provider, row.get("site_id")) for provider, row in mappings(feed)
                       if identity(provider, row.get("site_id"), feed) == primary), None)
         if not match:
-            return {}, None, None, None
+            return None, None
         site, key = match
+    return site, key
+
+
+def requested_mapping(db, ch, config, start, end):
+    """Check the selected source itself, without accepting an automatic fallback."""
+    site, key = requested_identity(ch, config)
+    if not site:
+        return {}, None, None, None
+    feed = ch.get("sourceFeedId") or ch["id"]
+    url = config.get("customXmltvUrl") if site == "custom" else None
     guide, fetched = cached(db, site, feed, key, start, end, url or "")
     return guide, site, fetched, key
 
@@ -272,6 +289,28 @@ def playlist_item_mode(item, mode):
     if item.get("followVerifiedFeedEpg") is True and not item.get("epgOverride"):
         return "automatic"
     return mode
+
+
+class CompositeGuide(dict):
+    """Track the origin of each retained programme without changing guide consumers."""
+
+    def __init__(self):
+        super().__init__()
+        self.origins = {}
+
+    def merge(self, schedule, provider, key):
+        engine.merge_schedule(self, schedule)
+        self.origins.update((slot, (provider, key, 0)) for slot in schedule
+                            if slot not in self.origins and self.get(slot) is schedule[slot])
+
+
+def contributors(guide, provider, key):
+    origins = getattr(guide, "origins", {})
+    sources = dict.fromkeys(origins[slot] for slot in sorted(origins))
+    if not sources and guide and provider:
+        sources[(provider, key, 0)] = None
+    return [dict(providerId=site, providerChannelId=source_key, shiftHours=shift)
+            for site, source_key, shift in sources]
 
 
 def selected_mapping(db, ch, item, mode, start, end):
@@ -307,12 +346,12 @@ def selected_mapping(db, ch, item, mode, start, end):
     if bulk and bulk[2] == feed:
         source, _, key, guide = bulk
         return guide, "bulk:" + source["id"], source["successful"], key
-    merged, provider, successful, selected_key = {}, None, None, None
+    merged, provider, successful, selected_key = CompositeGuide(), None, None, None
     for site, row in choices:
         provider_key = row.get("site_id")
         schedule, fetched = cached(db, site, feed, provider_key, start, end)
         if schedule:
-            engine.merge_schedule(merged, schedule)
+            merged.merge(schedule, site, provider_key)
             if not provider:
                 provider, successful, selected_key = site, fetched, provider_key
             if engine.has_current_programme(merged, start) and len(engine.schedule_days(merged, start)) >= min(3, (end.date() - start.date()).days):
@@ -333,21 +372,26 @@ def selected_mapping(db, ch, item, mode, start, end):
         # with a rewritten ID. Only the exact national input may be shifted here.
         national_feed = channel(db, engine.AZTECA_NATIONAL)
         if national_feed:
-            national, _, national_fetch, national_key = selected_mapping(
+            national, national_provider, national_fetch, national_key = selected_mapping(
                 db, {**national_feed, "epgOverride": None}, {}, mode, start - timedelta(hours=1), end)
         else:
-            national, national_fetch, national_key = {}, None, None
+            national, national_provider, national_fetch, national_key = CompositeGuide(), None, None, None
             for site, row in mappings(engine.AZTECA_NATIONAL):
                 provider_key = row.get("site_id")
                 entries, fetched = cached(db, site, engine.AZTECA_NATIONAL, provider_key,
                                           start - timedelta(hours=1), end)
                 if entries:
-                    engine.merge_schedule(national, entries)
+                    national.merge(entries, site, provider_key)
                     if national_key is None:
-                        national_fetch, national_key = fetched, provider_key
+                        national_provider, national_fetch, national_key = site, fetched, provider_key
         all_entries = {engine.AZTECA_NATIONAL: national, feed: merged}
         engine.apply_verified_delay(all_entries, {feed}, start, end)
         merged = all_entries[feed]
+        for slot in merged.keys() - merged.origins.keys():
+            original = slot - timedelta(hours=1)
+            site, key, shift = getattr(national, "origins", {}).get(
+                original, (national_provider, national_key, 0))
+            merged.origins[slot] = (site, key, shift + 1)
         if merged and not provider:
             provider, successful, selected_key = "Azteca Uno +1h", national_fetch, national_key
     return merged, provider, successful, selected_key

@@ -59,6 +59,21 @@ export const SmartEpgMatcherModal: React.FC = () => {
       : undefined;
 
   const activeMode = targetPlaylist?.epgMatchingMode ?? settings.epgMatchingMode;
+  const coverage = targetPlaylist && targetItem ? epgCoverage.find(row =>
+    row.playlistId === targetPlaylist.id && row.itemId === targetItem.itemId) : undefined;
+  const scoped = Boolean(targetItem);
+  const confidence = scoped ? coverage?.confidence : channel?.epgConfidence;
+  const mismatch = scoped ? coverage?.potentialMismatch : channel?.epgPotentialMismatch;
+  const userVerified = scoped ? coverage?.userVerified : channel?.epgUserVerified;
+  const mappingId = scoped ? coverage?.mappingId : channel?.epgMappingId;
+  const auditStatus = scoped ? coverage?.auditStatus : channel?.epgAuditStatus;
+  const comparisons = scoped ? coverage?.providerComparisons : channel?.epgProviderComparisons;
+  const contributors = scoped ? coverage?.contributors : channel?.epgContributors;
+  const selectedProvider = scoped ? coverage?.providerName : channel?.epgProviders[0]?.providerName;
+  const selectedKey = scoped ? coverage?.xmltvId : channel?.epgProviders[0]?.providerChannelId;
+  const savedConfig = targetItem?.epgOverride ?? channel?.epgOverride;
+  const savedMapping = Boolean(savedConfig?.approved &&
+    (savedConfig.selectedSuggestionId || savedConfig.customXmltvUrl));
 
   const [activeTab, setActiveTab] = useState<'suggestions' | 'compare' | 'manual'>('suggestions');
   const [suggestions, setSuggestions] = useState<EpgMatchSuggestion[]>([]);
@@ -168,6 +183,8 @@ export const SmartEpgMatcherModal: React.FC = () => {
   );
 
   if (!smartMatchTarget || !channel || !currentConfig) return null;
+  const canPinSelectedGuide = Boolean(mappingId && mappingId === currentConfig.selectedSuggestionId
+    && currentConfig.scheduleAvailable && contributors?.length === 1 && contributors[0].shiftHours === 0);
 
   const isMismatchStatus = (status: EpgMatchSuggestion['matchStatus']) =>
     status === 'regional_mismatch' ||
@@ -291,9 +308,9 @@ export const SmartEpgMatcherModal: React.FC = () => {
                 <span className="text-neutral-300 dark:text-neutral-700">·</span>
                 <MatchStatusIndicator status={currentConfig.matchStatus} />
                 <EpgConfidenceIndicator
-                  confidence={channel.epgConfidence}
-                  potentialMismatch={channel.epgPotentialMismatch}
-                  userVerified={channel.epgUserVerified || currentConfig.locked}
+                  confidence={confidence}
+                  potentialMismatch={mismatch}
+                  userVerified={userVerified}
                 />
                 {currentConfig.locked && (
                   <>
@@ -345,9 +362,7 @@ export const SmartEpgMatcherModal: React.FC = () => {
             <div>
               <span className="text-neutral-500 dark:text-neutral-400 block">Active EPG Source</span>
               <span className="font-semibold text-neutral-900 dark:text-neutral-100 font-mono">
-                {currentConfig.removed || !currentConfig.providerName
-                  ? 'Unmapped (None)'
-                  : `${currentConfig.providerName} · ${currentConfig.exactXmltvId}`}
+                {selectedProvider ? `${selectedProvider} · ${selectedKey ?? ''}` : 'No selected guide'}
               </span>
             </div>
             <div>
@@ -356,13 +371,19 @@ export const SmartEpgMatcherModal: React.FC = () => {
               </span>
               <span className="font-semibold text-neutral-900 dark:text-neutral-100">
                 <EpgConfidenceIndicator
-                  confidence={channel.epgConfidence}
-                  potentialMismatch={channel.epgPotentialMismatch}
-                  userVerified={channel.epgUserVerified || currentConfig.locked}
+                  confidence={confidence}
+                  potentialMismatch={mismatch}
+                  userVerified={userVerified}
                 />
                 <span className="font-normal text-neutral-500 ml-1">
                   ({currentConfig.approved ? 'Approved' : 'Needs review'})
                 </span>
+                {auditStatus === 'stale' && <span className="ml-1">· Audit stale</span>}
+                {comparisons?.map(comparison => (
+                  <span key={comparison.providerId + comparison.providerChannelId} className="block font-normal">
+                    {comparison.providerId} · {comparison.outcome} · {comparison.overlap} overlapping
+                  </span>
+                ))}
               </span>
             </div>
             <div>
@@ -385,15 +406,15 @@ export const SmartEpgMatcherModal: React.FC = () => {
           {/* Lock / Reset / Remove Controls */}
           <div className="flex flex-wrap items-center gap-2">
             <button
-              disabled={mappingBusy}
+              disabled={mappingBusy || (!currentConfig.locked && !savedMapping && !canPinSelectedGuide)}
               onClick={() =>
                 updateSmartEpgConfig({
                   channelId: channel.id,
                   playlistId: targetPlaylist?.id,
                   itemId: targetItem?.itemId,
-                  patch: channel.epgOverride?.selectedSuggestionId || targetItem?.epgOverride?.selectedSuggestionId
-                    ? { locked: !currentConfig.locked }
-                    : { ...currentConfig, locked: !currentConfig.locked },
+                  patch: !currentConfig.locked && !savedMapping && canPinSelectedGuide
+                    ? { ...currentConfig, locked: true }
+                    : { locked: !currentConfig.locked },
                 })
               }
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
@@ -401,11 +422,19 @@ export const SmartEpgMatcherModal: React.FC = () => {
                   ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
                   : 'border-neutral-200 dark:border-[#2D333B] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#232830]'
               }`}
-              title="Locked mappings are never silently replaced by automatic refreshes"
+              title={savedMapping || canPinSelectedGuide
+                ? 'Protect the selected mapping from automatic replacement'
+                : 'Apply a provider to lock its mapping'}
             >
               {currentConfig.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
               <span>{currentConfig.locked ? 'Locked' : 'Lock Mapping'}</span>
             </button>
+            {savedMapping && mappingId && !userVerified && currentConfig.scheduleAvailable && (
+              <button className="badge-soft" disabled={mappingBusy} onClick={() => updateSmartEpgConfig({
+                channelId: channel.id, playlistId: targetPlaylist?.id, itemId: targetItem?.itemId,
+                patch: { confirmMappingId: mappingId },
+              })}>Confirm selected guide</button>
+            )}
 
             <button
               onClick={() =>

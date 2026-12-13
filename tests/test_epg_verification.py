@@ -1,7 +1,7 @@
 import json
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -36,6 +36,205 @@ class EpgVerificationTests(unittest.TestCase):
     def save(self, site, feed, key, payload):
         with store.database() as db:
             schedules.save(db, site, feed, key, payload)
+
+    def config(self, site, key, feed, **fields):
+        return dict(selectedSuggestionId=schedules.identity(site, key, feed),
+                    providerId=site, providerChannelId=key, approved=True, **fields)
+
+    def test_playlist_overrides_use_their_own_cached_guide_and_audit(self):
+        start = engine.now()
+        feed = "NewsChannel.us@SD"
+        ch = self.channel(feed, "News Channel")
+        good = self.config("alpha", feed, feed, locked=True)
+        bad = self.config("beta", "NewsChannel.mx@West", feed, locked=True)
+        beta_key = bad["providerChannelId"]
+        self.save("alpha", feed, feed, document(feed, "Morning News", start))
+        self.save("beta", feed, beta_key, document(feed, "Una novela", start))
+        with store.database() as db:
+            store.put(db, "channel", ch)
+            for name, config in (("good", good), ("bad", bad)):
+                store.put(db, "playlist", dict(id=name, items=[
+                    dict(itemId=name + "-item", channelId=feed, epgOverride=config)]))
+            job = jobs.enqueue(db, "epg_audit", "Audit playlists", {"ids": [feed]})
+        with patch.object(schedules, "mappings", return_value=[
+            self.mapping("alpha", feed, "News Channel"),
+            self.mapping("beta", beta_key, "Unrelated Network West", "es"),
+        ]):
+            jobs.execute(job)
+            client = TestClient()
+            snapshot = client.get("/api/v1/state").json()
+            rows = {row["playlistId"]: row for row in snapshot["epgCoverage"]}
+            self.assertEqual(rows["good"]["confidence"], "high")
+            self.assertEqual(rows["bad"]["confidence"], "low")
+            self.assertEqual(rows["bad"]["providerId"], "beta")
+            self.assertEqual(rows["bad"]["xmltvId"], beta_key)
+            self.assertNotEqual(rows["bad"]["mappingId"], rows["good"]["mappingId"])
+            self.assertEqual(rows["bad"]["auditStatus"], "current")
+            self.assertFalse(rows["bad"]["userVerified"])
+            self.assertEqual(snapshot["programmesByChannel"]["bad-item"][0]["title"], "Una novela")
+            warnings = {warning["code"] for warning in rows["bad"]["mismatchWarnings"]}
+            self.assertTrue({"country_mismatch", "language_mismatch", "name_conflict"} <= warnings)
+            self.save("beta", feed, beta_key, document(feed, "Nueva novela", start))
+            rows = {row["playlistId"]: row for row in client.get("/api/v1/state").json()["epgCoverage"]}
+            self.assertEqual(rows["bad"]["auditStatus"], "stale")
+            self.assertEqual(rows["good"]["auditStatus"], "stale")  # competitor changed
+            self.assertEqual(rows["bad"]["providerId"], "beta")
+
+    def test_composite_guide_keeps_only_retained_contributors(self):
+        start = engine.now()
+        feed = "Composite.us@SD"
+        ch = self.channel(feed, "Composite")
+        base = start - timedelta(minutes=10)
+        first = [(f"News {i}", base + timedelta(hours=i), base + timedelta(hours=i+1))
+                 for i in range(3)]
+        self.save("alpha", feed, feed, timeline(feed, first))
+        self.save("beta", feed, "beta-key", timeline(feed, [
+            ("Different programme", base, base + timedelta(hours=2)),
+            ("Later News", base + timedelta(hours=3), base + timedelta(hours=4)),
+        ]))
+        self.save("discarded", feed, "discarded-key", timeline(feed, first[:1]))
+        with store.database() as db, patch.object(schedules, "mappings", return_value=[
+                self.mapping("alpha", feed, "Composite"), self.mapping("beta", "beta-key", "Composite"),
+                self.mapping("discarded", "discarded-key", "Composite")]):
+            guide, provider, _, key = schedules.selected_mapping(db, ch, {}, "automatic", start,
+                                                                schedules.window(start, 3))
+            self.assertEqual(provider, "alpha")
+            self.assertEqual([guide[slot].findtext("title") for slot in sorted(guide)],
+                             ["News 0", "News 1", "News 2", "Later News"])
+            self.assertEqual([row["providerId"] for row in schedules.contributors(guide, provider, key)],
+                             ["alpha", "beta"])
+            audit = epg_verification.audit_channel(db, ch, start)
+            self.assertEqual(audit["epgIndependentSources"], 0)
+
+    def test_all_independent_comparisons_expose_disagreement(self):
+        start = engine.now()
+        feed = "Competing.us@SD"
+        ch = self.channel(feed, "Competing")
+        base = start - timedelta(minutes=10)
+        rows = [(f"News {i}", base + timedelta(hours=i), base + timedelta(hours=i+1)) for i in range(5)]
+        self.save("agree", feed, "agree-key", timeline(feed, rows + [
+            ("Extra", base + timedelta(hours=5), base + timedelta(hours=6))]))
+        self.save("conflict", feed, "conflict-key",
+                  timeline(feed, [(f"Sport {i}", begin, end) for i, (_, begin, end) in enumerate(rows[:3])]))
+        result = self.assess(ch, start, "main", feed, timeline(feed, rows), [
+            self.mapping("main", feed, "Competing"),
+            self.mapping("agree", "agree-key", "Competing"),
+            self.mapping("conflict", "conflict-key", "Competing")])
+        self.assertEqual(result["epgAgreement"], "conflict")
+        self.assertEqual(result["epgIndependentSources"], 2)
+        self.assertNotEqual(result["epgConfidence"], "high")
+        self.assertEqual({row["outcome"] for row in result["epgProviderComparisons"]}, {"agreed", "conflict"})
+
+    def test_full_guide_does_not_skip_another_playlist_items_provider(self):
+        start = engine.now()
+        feed = "Refresh.us@SD"
+        ch = self.channel(feed, "Refresh")
+        rows = [("Day programme", start.replace(hour=0, minute=0, second=0, microsecond=0)
+                 + timedelta(days=i), start.replace(hour=0, minute=0, second=0, microsecond=0)
+                 + timedelta(days=i+1)) for i in range(3)]
+        payload = timeline(feed, rows)
+        self.save("alpha", feed, feed, payload)
+        with store.database() as db:
+            job = jobs.enqueue(db, "epg_retrieval", "Refresh guides", {})
+        items = [{"epgOverride": self.config(site, key, feed, locked=True)}
+                 for site, key in (("alpha", feed), ("beta", "beta-key"))]
+
+        def retrieve(site, batch, *_, **kwargs):
+            self.save(site, feed, batch[feed].get("site_id"), payload)
+            return engine.read_programmes(payload, {feed}, start, schedules.window(start, 3))
+
+        with patch.object(schedules, "mappings", return_value=[
+                self.mapping("alpha", feed, "Refresh"), self.mapping("beta", "beta-key", "Refresh")]), \
+                patch.object(schedules, "retrieve", side_effect=retrieve):
+            self.assertEqual(jobs.refresh_schedules(job, [(ch, item) for item in items], 3, start), [])
+            with store.database() as db:
+                guide, provider, _, _ = schedules.selected_mapping(db, ch, items[1], "automatic",
+                                                                    start, schedules.window(start, 3))
+        self.assertTrue(guide)
+        self.assertEqual(provider, "beta")
+
+    def test_lock_and_explicit_confirmation_are_independent(self):
+        start = engine.now()
+        feed = "Confirm.us@SD"
+        ch = self.channel(feed, "Confirm")
+        ch["epgOverride"] = self.config("alpha", feed, feed, locked=True)
+        self.save("alpha", feed, feed, document(feed, "News", start))
+        self.save("beta", feed, "beta-key", document(feed, "Sports", start))
+        with store.database() as db:
+            store.put(db, "channel", ch)
+            store.put(db, "epg_audit", dict(id=feed, feedId=feed, providerId="alpha",
+                                           providerChannelId=feed, epgUserVerified=True, epgAuditedAt=start.isoformat()))
+        route = f"/api/v1/channels/{feed}/epg"
+        client = TestClient()
+        with patch.object(schedules, "mappings", return_value=[
+            self.mapping("alpha", feed, "Confirm"), self.mapping("beta", "beta-key", "Confirm"),
+        ]):
+            def update(fields):
+                response = client.request("PATCH", route, json=fields)
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()["channel"]
+            locked = update({"locked": True})
+            self.assertFalse(locked["epgUserVerified"])
+            self.assertTrue(locked["epgLocked"])
+            self.assertEqual(locked["epgAuditStatus"], "stale")
+            confirmed = update({"confirmMappingId": locked["epgMappingId"]})
+            self.assertTrue(confirmed["epgUserVerified"])
+            unlocked = update({"locked": False})
+            self.assertTrue(unlocked["epgUserVerified"])
+            self.assertFalse(unlocked["epgLocked"])
+            changed = update(self.config("beta", "beta-key", feed))
+            self.assertFalse(changed["epgUserVerified"])
+            self.assertEqual(client.request("PATCH", route, json={
+                "confirmMappingId": locked["epgMappingId"]}).status_code, 409)
+
+    def test_fallback_does_not_inherit_the_requested_providers_metadata(self):
+        start = engine.now()
+        feed = "Fallback.us@SD"
+        ch = self.channel(feed, "Fallback")
+        primary = schedules.identity("alpha", "missing", feed)
+        ch["epgOverride"] = self.config(
+            "alpha", "missing", feed, providerChannelName="Wrong Channel", language="es",
+            userVerified=True, verifiedMappingId=primary,
+            fallbackProviderIds=[schedules.identity("beta", feed, feed)])
+        self.save("beta", feed, feed, document(feed, "Fallback News", start))
+        with store.database() as db:
+            store.put(db, "channel", ch)
+            store.put(db, "playlist", dict(id="fallback", items=[dict(itemId="fallback-item", channelId=feed)]))
+        with patch.object(schedules, "mappings", return_value=[
+                self.mapping("alpha", "missing", "Wrong Channel", "es"),
+                self.mapping("beta", feed, "Fallback")]):
+            coverage = TestClient().get("/api/v1/state").json()["epgCoverage"][0]
+        self.assertEqual(coverage["providerId"], "beta")
+        self.assertEqual(coverage["confidence"], "high")
+        self.assertFalse(coverage["userVerified"])
+        self.assertFalse(coverage["potentialMismatch"])
+
+    def test_signed_timeshift_and_regional_affiliate_conflicts(self):
+        start = engine.now()
+        feed = "Network.us@Boston"
+        ch = self.channel(feed, "Network Boston +1h")
+        result = self.assess(ch, start, "alpha", "Network.us@Chicago",
+                             document(feed, "Network News", start), [
+                                 self.mapping("alpha", "Network.us@Chicago", "Network Chicago -1h")])
+        self.assertTrue({"variant_mismatch", "regional_mismatch"} <= {
+            row["code"] for row in result["epgMismatchWarnings"]})
+
+    def test_fall_back_repeated_wall_clock_hour_uses_each_broadcast_instant(self):
+        start = datetime(2026, 11, 1, 4, tzinfo=timezone.utc)
+        feed = "Eastern.us@SD"
+        ch = self.channel(feed, "Eastern")
+        east = ZoneInfo("America/New_York")
+        utc = [(f"News {i}", start + timedelta(hours=i), start + timedelta(hours=i + 1))
+               for i in range(4)]
+        regional = [(title, begin.astimezone(east), end.astimezone(east)) for title, begin, end in utc]
+        self.assertEqual(regional[1][1].hour, regional[2][1].hour)
+        self.assertNotEqual(regional[1][1].utcoffset(), regional[2][1].utcoffset())
+        self.save("beta", feed, "east", timeline(feed, regional + [
+            ("Later show", start + timedelta(hours=4), start + timedelta(hours=5))]))
+        result = self.assess(ch, start, "alpha", feed, timeline(feed, utc), [
+            self.mapping("alpha", feed, "Eastern"), self.mapping("beta", "east", "Eastern")])
+        self.assertEqual(result["epgProviderComparisons"][0]["overlap"], 4)
+        self.assertEqual(result["epgAgreement"], "agreed")
 
     def assess(self, ch, start, provider, key, payload, mappings, config=None, days=3):
         feed = ch.get("sourceFeedId") or ch["id"]
@@ -184,7 +383,9 @@ class EpgVerificationTests(unittest.TestCase):
         start = engine.now()
         feed = "User.us@SD"
         ch = self.channel(feed, "User Channel")
-        config = {"approved": True, "locked": True, "userVerified": True}
+        mapping_id = schedules.identity("alpha", feed, feed)
+        config = {"approved": True, "locked": True, "userVerified": True,
+                  "selectedSuggestionId": mapping_id, "verifiedMappingId": mapping_id}
         result = self.assess(
             ch, start, "alpha", feed, document(feed, "User Show", start),
             [self.mapping("alpha", feed, "User Channel")], config=config)

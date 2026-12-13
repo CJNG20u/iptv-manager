@@ -54,6 +54,21 @@ export type EpgStatus = 'verified' | 'potential' | 'partial' | 'missing' | 'not_
 export type EpgClassification = 'verified' | 'partial' | 'missing' | 'expired';
 export type EpgConfidence = 'high' | 'medium' | 'low' | 'unverified';
 export type EpgAgreement = 'agreed' | 'conflict' | 'partial' | 'duplicate' | 'single' | 'insufficient';
+export type EpgAuditStatus = 'current' | 'stale' | 'not_audited';
+
+export interface EpgContributor {
+  providerId: string;
+  providerChannelId: string;
+  shiftHours: number;
+}
+
+export interface EpgProviderComparison {
+  providerId: string;
+  providerChannelId: string;
+  overlap: number;
+  agreementPct: number | null;
+  outcome: 'agreed' | 'conflict' | 'partial' | 'insufficient';
+}
 
 export interface EpgConfidenceEvidence {
   code: string;
@@ -136,6 +151,8 @@ export interface ChannelEpgMappingConfig {
   approved: boolean;
   removed: boolean;
   userVerified?: boolean;
+  verifiedMappingId?: string;
+  confirmMappingId?: string;
   matchStatus: EpgMatchStatus;
   identityConfidence: number;
   scheduleAvailable: boolean;
@@ -181,6 +198,8 @@ export interface StreamReliability {
   consecutiveFailures: number;
   latencyMs?: number | null;
   lastCheckedAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastFailureAt?: string | null;
   nextValidationAt?: string | null;
   unstable: boolean;
   verifiedStreams: number;
@@ -264,6 +283,11 @@ export interface Channel {
   epgIndependentSources?: number;
   epgUserVerified?: boolean;
   epgAuditedAt?: string;
+  epgAuditStatus?: EpgAuditStatus;
+  epgMappingId?: string | null;
+  epgContributors?: EpgContributor[];
+  epgProviderComparisons?: EpgProviderComparison[];
+  epgLocked?: boolean;
   epgVerificationReason?: string | null;
   selectedStreamId: string;
   streams: StreamSource[];
@@ -405,6 +429,8 @@ export interface SelfHealingChannelStatus {
   restoredAt?: string;
   lastSuccessAt?: string;
   lastRetryAt?: string;
+  lastFailureAt?: string;
+  lastEpgSuccessAt?: string;
   lastEvaluatedAt?: string;
   streamStatus?: string;
   epgStatus?: string;
@@ -534,6 +560,15 @@ export interface PlaylistEpgCoverage {
   providerName?: string | null;
   xmltvId?: string | null;
   confidence?: EpgConfidence;
+  confidenceScore?: number;
+  confidenceEvidence?: EpgConfidenceEvidence[];
+  mismatchWarnings?: EpgMismatchWarning[];
+  agreement?: EpgAgreement;
+  providerComparisons?: EpgProviderComparison[];
+  contributors?: EpgContributor[];
+  mappingId?: string | null;
+  auditStatus?: EpgAuditStatus;
+  auditedAt?: string | null;
   potentialMismatch?: boolean;
   userVerified?: boolean;
   lastRefresh?: string | null;

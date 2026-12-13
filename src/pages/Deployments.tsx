@@ -569,8 +569,10 @@ export const Deployments: React.FC = () => {
                               </div>
                               <p className="mt-0.5 text-neutral-500 dark:text-neutral-400">{entry.reason}</p>
                               <p className="mt-0.5 font-mono text-[10px] text-neutral-400">
-                                Last success: {entry.lastSuccessAt ? formatRelativeTime(entry.lastSuccessAt) : 'never'}
-                                {' · '}Last retry: {entry.lastRetryAt ? formatRelativeTime(entry.lastRetryAt) : 'pending'}
+                                Stream verified: {entry.lastSuccessAt ? formatRelativeTime(entry.lastSuccessAt) : 'unknown'}
+                                {' · '}Last attempt: {entry.lastRetryAt ? formatRelativeTime(entry.lastRetryAt) : 'unknown'}
+                                {' · '}Last failure: {entry.lastFailureAt ? formatRelativeTime(entry.lastFailureAt) : 'unknown'}
+                                {' · '}EPG retrieved: {entry.lastEpgSuccessAt ? formatRelativeTime(entry.lastEpgSuccessAt) : 'unknown'}
                               </p>
                             </div>
                           ))}

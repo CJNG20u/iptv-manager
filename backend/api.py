@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import bulk_epg, discovery, engine, reliability, schedules, security, self_healing, store
+from . import bulk_epg, discovery, engine, epg_verification, reliability, schedules, security, self_healing, store
 from .jobs import (SEARCH_JOB_TYPES, create_discovery_run, deployment_failover_blocked,
                    discovery_signature, discovery_summary, enqueue, pause_discovery,
                    record_probe, resume_discovery, selected_stream, update)
@@ -158,12 +158,45 @@ def verify_epg_selection(db, ch, config, previous, start):
     return changed
 
 
+def save_epg_verification(ch, config, previous, explicit=False):
+    for key in ("selectedSuggestionId", "providerId", "providerChannelId", "exactXmltvId",
+                "customXmltvUrl", "confirmMappingId"):
+        if key in config and config.get(key) != previous.get(key):
+            value = config[key]
+            if value is not None and (not isinstance(value, str) or len(value) > 2048):
+                raise HTTPException(422, f"Invalid EPG mapping field {key}")
+    if "fallbackProviderIds" in config and config["fallbackProviderIds"] != previous.get("fallbackProviderIds"):
+        fallbacks = config["fallbackProviderIds"]
+        if (not isinstance(fallbacks, list) or len(fallbacks) > 100
+                or any(not isinstance(value, str) or len(value) > 2048 for value in fallbacks)):
+            raise HTTPException(422, "Invalid EPG fallback providers")
+    changed = any(config.get(key) != previous.get(key) for key in (
+        "selectedSuggestionId", "providerId", "providerChannelId", "exactXmltvId",
+        "customXmltvUrl", "approved", "removed"))
+    confirm = config.pop("confirmMappingId", None)
+    if not (confirm or explicit or changed):
+        config.pop("verifiedMappingId", None)
+        if previous.get("verifiedMappingId"):
+            config["verifiedMappingId"] = previous["verifiedMappingId"]
+        return
+    site, key = schedules.requested_identity(ch, config)
+    mapping = epg_verification.mapping_id(ch, site, key, config)
+    if confirm and confirm != mapping:
+        raise HTTPException(409, "The EPG mapping changed. Review the current mapping before confirming.")
+    confirmed = bool(mapping and (confirm or explicit and config.get("userVerified") is True))
+    if confirmed or "userVerified" in config or previous.get("userVerified"):
+        config["userVerified"] = confirmed
+    config.pop("verifiedMappingId", None)
+    if confirmed:
+        config["verifiedMappingId"] = mapping
+
+
 def channel_guide(db, ch, start):
     assessment = discovery.assess_epg(db, ch, start)
-    provider = schedules.provider_name(db, assessment.provider)
     return {"channel": discovery.with_epg(
-        db, ch, start, assessment, audit=discovery.epg_audit_for(db, ch["id"])), "programmes": [
-        schedules.programme(ch["id"], assessment.schedule[slot], provider) for slot in sorted(assessment.schedule)]}
+        db, ch, start, assessment, audit=discovery.epg_audit_for(db, ch["id"])),
+        "programmes": schedules.timeline(ch["id"], assessment.schedule, assessment.provider,
+                                         lambda site: schedules.provider_name(db, site))}
 
 
 @app.get(API + "/channels/{cid}")
@@ -225,7 +258,10 @@ def state(include_activity: bool = True):
             if cached and cached[0] == cache_key and cached[1] > time.monotonic():
                 return cached[2]
         playlists = collect(db, "playlist")
-        audits = discovery.epg_audit_map(db)
+        workspace_ids = discovery.workspace_channel_ids(db)
+        item_audit_ids = {(playlist["id"], item["itemId"]): epg_verification.playlist_audit_id(playlist, item)
+                          for playlist in playlists for item in playlist["items"]}
+        audits = epg_verification.audit_map(db, workspace_ids | set(item_audit_ids.values()))
         channels = {}
         channel_assessments = {}
         channel_cache = {}
@@ -248,11 +284,7 @@ def state(include_activity: bool = True):
             return provider_names[provider]
 
         def assessment_for(ch, cid, item, mode):
-            config = item.get("epgOverride") or {}
-            # The automatic no-override assessment is identical to the global
-            # channel assessment, so it is reused for every playlist item.
-            key = "global" if mode == "automatic" and not config else (
-                mode, json.dumps(config, sort_keys=True, separators=(",", ":"), default=str))
+            key = epg_verification.playlist_scope(ch, item, mode)
             cache_key = (cid, key)
             if cache_key not in assessment_cache:
                 assessment_cache[cache_key] = (
@@ -271,10 +303,8 @@ def state(include_activity: bool = True):
         def timeline_for(cid, key, assessment):
             cache_key = (cid, key)
             if cache_key not in timeline_cache:
-                name = provider_name(assessment.provider)
-                timeline_cache[cache_key] = [
-                    schedules.programme(cid, assessment.schedule[slot], name)
-                    for slot in sorted(assessment.schedule)]
+                timeline_cache[cache_key] = schedules.timeline(
+                    cid, assessment.schedule, assessment.provider, provider_name)
             return timeline_cache[cache_key]
 
         for pl in playlists:
@@ -291,8 +321,8 @@ def state(include_activity: bool = True):
                     channels[cid] = enriched_for(ch, cid, "global", channel_assessments[cid])
                 key, assessment = assessment_for(ch, cid, item, mode)
                 config = item.get("epgOverride") or ch.get("epgOverride") or {}
-                provider = assessment.provider or config.get("providerId")
-                name = provider_name(provider) or config.get("providerName")
+                provider = assessment.provider
+                name = provider_name(provider)
                 programme_map[item["itemId"]] = timeline_for(cid, key, assessment)
                 if cid not in programme_map:
                     programme_map[cid] = timeline_for(cid, "global", channel_assessments[cid])
@@ -303,18 +333,34 @@ def state(include_activity: bool = True):
                 if classification_key not in classification_cache:
                     classification_cache[classification_key] = discovery.classification(
                         assessment.schedule, start, config)
-                verification = enriched_cache.get((cid, key)) or channels.get(cid) or audits.get(cid) or {}
+                item_audit = audits.get(item_audit_ids[pl["id"], item["itemId"]])
+                cache_key = ((cid, key) if key == "global" else
+                             (cid, key, item_audit.get("evidenceRevision") if item_audit else False))
+                if cache_key not in enriched_cache:
+                    enriched_cache[cache_key] = epg_verification.current(
+                        db, ch, start, provider, assessment.key, assessment.schedule,
+                        assessment.fetched, config, item_audit, compare=True)
+                verification = enriched_cache[cache_key]
+                if key == "global" and item_audit and not audits.get(cid):
+                    verification = {**verification, "epgAuditStatus": "stale"}
                 coverage.append(dict(itemId=item["itemId"], playlistId=pl["id"], channelId=cid,
                                      status=assessment.status,
                                      classification=classification_cache[classification_key],
                                      countryCode=country, providerId=provider,
-                                     providerName=name, xmltvId=(assessment.key or config.get("providerChannelId")
-                                                                or config.get("exactXmltvId")),
+                                     providerName=name, xmltvId=assessment.key,
                                      confidence=verification.get("epgConfidence"),
+                                     confidenceScore=verification.get("epgConfidenceScore"),
+                                     confidenceEvidence=verification.get("epgConfidenceEvidence"),
+                                     mismatchWarnings=verification.get("epgMismatchWarnings"),
+                                     agreement=verification.get("epgAgreement"),
+                                     providerComparisons=verification.get("epgProviderComparisons"),
+                                     contributors=verification.get("epgContributors"),
+                                     mappingId=verification.get("epgMappingId"),
+                                     auditStatus=verification.get("epgAuditStatus"),
+                                     auditedAt=verification.get("epgAuditedAt"),
                                      potentialMismatch=verification.get("epgPotentialMismatch", False),
                                      userVerified=verification.get("epgUserVerified", False),
                                      lastRefresh=assessment.fetched, locked=bool(config.get("locked"))))
-        workspace_ids = discovery.workspace_channel_ids(db)
         for cid in sorted(workspace_ids - channels.keys()):
             ch = load_channel(cid)
             if ch:
@@ -550,6 +596,15 @@ def persist_playlist(db, playlist, existing, *, verified_items=None, publication
         if cid not in channels:
             channels[cid] = channel_or_404(db, cid)
         ch = channels[cid]
+        config = item.get("epgOverride")
+        if config is not None:
+            if not isinstance(config, dict):
+                raise HTTPException(422, "Invalid EPG override")
+            old_item = previous_items.get(item["itemId"], {})
+            previous = (old_item.get("epgOverride") or ch.get("epgOverride") or {}
+                        if old_item.get("channelId", cid) == cid else {})
+            if config != previous:
+                save_epg_verification(ch, config, previous)
         published = previous_items.get(item["itemId"], {}).get("publishedId")
         if not published:
             feed = ch.get("sourceFeedId") or ch["id"]
@@ -898,7 +953,7 @@ def custom_epg(cid: str, value: dict):
         if len(payload) > 16 * 1024 * 1024:
             raise HTTPException(413, "XMLTV upload exceeds 16 MiB")
         url = "upload:" + schedules.identity("upload", key, feed, base64.b64encode(payload[:64]).decode() + uuid4().hex)
-    elif not isinstance(url, str) or not url.startswith(("https://", "http://")):
+    elif not isinstance(url, str) or len(url) > 2048 or not url.startswith(("https://", "http://")):
         raise HTTPException(422, "Provide an HTTP or HTTPS XMLTV URL")
     start = engine.now()
     try:
@@ -937,6 +992,12 @@ def save_channel(cid: str, value: dict):
             if not source:
                 raise HTTPException(422, "Unknown stream")
             ch["streamStatus"] = source["status"]
+        if isinstance(value.get("epgOverride"), dict):
+            save_epg_verification(ch, value["epgOverride"], ch.get("epgOverride") or {},
+                                  explicit=value["epgOverride"].get("userVerified") is True
+                                  and not (ch.get("epgOverride") or {}).get("userVerified"))
+        elif "epgOverride" in value and value["epgOverride"] is not None:
+            raise HTTPException(422, "Invalid EPG override")
         ch.update({k: v for k, v in value.items() if k in allowed})
         put(db, "channel", ch)
         if isinstance(value.get("epgOverride"), dict):
@@ -952,7 +1013,7 @@ def update_feed_epg(cid: str, patch: dict):
         ch = channel_or_404(db, cid)
         previous = ch.get("epgOverride") or {}
         config = {**previous, **patch, "lastUpdatedAt": start.isoformat()}
-        # A source change is a new verification, while locking rechecks the saved mapping.
+        save_epg_verification(ch, config, previous, explicit="userVerified" in patch)
         changed = verify_epg_selection(db, ch, config, previous, start)
         ch["epgOverride"] = config
         put(db, "channel", ch)
@@ -1233,6 +1294,7 @@ def resume_discovery_run(run_id: str):
 @app.post(API + "/jobs/cancel-all")
 def cancel_all_jobs():
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         cancelled = 0
         for row in db.execute("SELECT body FROM jobs WHERE status IN ('queued','running')").fetchall():
             job = json.loads(row[0])
@@ -1253,6 +1315,7 @@ def clear_job_history():
 @app.delete(API + "/jobs/{jid}")
 def cancel_job(jid: str):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT body FROM jobs WHERE id=? AND status IN ('queued','running')", (jid,)).fetchone()
         if row:
             job = json.loads(row[0])
@@ -1384,10 +1447,12 @@ def restore(did: str, version: int):
         db.execute("BEGIN IMMEDIATE")
         dep = require(db, "deployment", did)
         snapshot = next((v for v in dep["versions"] if v["versionNumber"] == version), None)
-        if not snapshot:
+        if not snapshot or not db.execute(
+                "SELECT 1 FROM releases WHERE deployment=? AND version=?", (did, version)).fetchone():
             missing()
         dep.update(currentVersion=version, channelCount=snapshot["channelCount"],
-                   workingStreams=snapshot["workingStreams"], epgCoveragePct=snapshot["epgCoveragePct"])
+                   workingStreams=snapshot["workingStreams"], epgCoveragePct=snapshot["epgCoveragePct"],
+                   updatedAt=timestamp())
         put(db, "deployment", dep)
     return dep
 
@@ -1408,7 +1473,11 @@ def remove_deployment(did: str):
 def artifact(slug: str, filename: str, request: Request, token: str = ""):
     with database() as db:
         dep = next((d for d in collect(db, "deployment") if d["slug"] == slug), None)
-        if not dep or (dep["accessTokenEnabled"] and not hmac.compare_digest(dep["accessToken"].encode(), token.encode())):
+        if not dep:
+            missing()
+        secret = dep.get("accessToken")
+        if dep.get("accessTokenEnabled") and (not isinstance(secret, str) or not secret
+                                              or not hmac.compare_digest(secret.encode(), token.encode())):
             missing()
         release = db.execute("SELECT * FROM releases WHERE deployment=? AND version=?",
                              (dep["id"], dep["currentVersion"])).fetchone()

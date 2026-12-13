@@ -323,9 +323,10 @@ export const ChannelDetailsModal: React.FC = () => {
                         potentialMismatch={channel.epgPotentialMismatch}
                         userVerified={channel.epgUserVerified}
                       />
+                      {channel.epgLocked && <span className="badge-soft">Locked</span>}
                     </div>
                     <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                      {channel.epgAuditedAt
+                      {channel.epgAuditStatus === 'stale' ? 'Audit stale' : channel.epgAuditedAt
                         ? `Audited ${formatRelativeTime(channel.epgAuditedAt)}`
                         : 'Confidence from cached metadata'}
                     </span>
@@ -339,8 +340,8 @@ export const ChannelDetailsModal: React.FC = () => {
                     </div>
                     <div>
                       <span className="text-neutral-500 dark:text-neutral-400">Matched channel ID</span>
-                      <p className="font-mono text-neutral-800 dark:text-neutral-200 truncate">
-                        {channel.epgProviders[0]?.providerChannelId || channel.xmltvChannelId}
+                      <p className="font-mono text-neutral-800 dark:text-neutral-200 truncate" title={channel.epgMappingId ?? undefined}>
+                        {channel.epgProviders[0]?.providerChannelId || '—'}
                       </p>
                     </div>
                     <div>
@@ -350,6 +351,12 @@ export const ChannelDetailsModal: React.FC = () => {
                       </p>
                     </div>
                   </div>
+                  {(channel.epgContributors?.length ?? 0) > 1 && (
+                    <p className="mt-2 text-[11px] text-neutral-600 dark:text-neutral-400">
+                      Contributing mappings · {channel.epgContributors?.map(source =>
+                        `${source.providerId} / ${source.providerChannelId}`).join(', ')}
+                    </p>
+                  )}
                   {Boolean(channel.epgConfidenceEvidence?.length) && (
                     <ul className="mt-2 space-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
                       {channel.epgConfidenceEvidence!.slice(0, 4).map((item) => (

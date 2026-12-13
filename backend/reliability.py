@@ -143,6 +143,14 @@ def record_result(source, result, prefs=None, now=None):
     successes, failures = _counts(source)
     consecutive = _integer(source.get("consecutiveFailures"))
 
+    old_success = successful_at(source)
+    old_failure = failed_at(source)
+    if old_success:
+        source["lastSuccessAt"] = old_success
+    else:
+        source.pop("lastSuccessAt", None)
+    if old_failure:
+        source["lastFailureAt"] = old_failure
     if status in VERIFIED_STATUSES:
         successes += 1
         consecutive = 0
@@ -151,7 +159,6 @@ def record_result(source, result, prefs=None, now=None):
     elif status == "reachable":
         successes += 1
         consecutive = 0
-        source["lastSuccessAt"] = checked
     elif status in FAILED_STATUSES:
         failures += 1
         consecutive += 1
@@ -168,6 +175,24 @@ def record_result(source, result, prefs=None, now=None):
     source["validationIntervalHours"] = interval
     source["nextValidationAt"] = next_validation_at(source, now, prefs)
     return source
+
+
+def successful_at(source):
+    last_success = source.get("lastSuccessAt")
+    if last_success and (source.get("status") != "reachable" or
+                         last_success != (source.get("lastCheckedAt") or source.get("checkedAt"))):
+        return last_success
+    if source.get("status") in VERIFIED_STATUSES:
+        return source.get("lastCheckedAt") or source.get("checkedAt")
+    return None
+
+
+def failed_at(source):
+    if source.get("lastFailureAt"):
+        return source["lastFailureAt"]
+    if source.get("status") in FAILED_STATUSES:
+        return source.get("lastCheckedAt") or source.get("checkedAt")
+    return None
 
 
 def is_due(source, now=None):
@@ -255,7 +280,9 @@ def summary(ch):
         "failures": _integer(selected.get("failureCount")),
         "consecutiveFailures": _integer(selected.get("consecutiveFailures")),
         "latencyMs": _latency(selected) if _latency(selected) is not None else _latency(best or {}),
-        "lastCheckedAt": selected.get("lastCheckedAt") or ch.get("lastValidatedAt"),
+        "lastCheckedAt": selected.get("lastCheckedAt") or selected.get("checkedAt") or ch.get("lastValidatedAt"),
+        "lastSuccessAt": successful_at(selected),
+        "lastFailureAt": failed_at(selected),
         "nextValidationAt": selected.get("nextValidationAt") or (next_dates[0] if next_dates else None),
         "unstable": is_unstable(selected) or not verified,
         "verifiedStreams": len(verified),

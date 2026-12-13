@@ -136,10 +136,23 @@ export function EpgCoverageDashboard() {
                               userVerified={row.userVerified}
                               compact
                             />
+                            <div className="text-[11px] text-[var(--muted)]"
+                              title={row.mismatchWarnings?.map(warning => warning.detail).join('\n')}>
+                              {row.auditStatus === 'stale' ? 'Audit stale' : row.auditStatus === 'current' ? 'Audited' : 'Cached assessment'}
+                              {row.agreement && ` · ${row.agreement}`}
+                            </div>
                           </td>
-                          <td><span className="block max-w-[180px] truncate" title={row.providerName || '—'}>{row.providerName || '—'}</span></td>
                           <td>
-                            <span className="block max-w-[220px] truncate font-mono text-[11px] text-[var(--muted)]" title={row.xmltvId || '—'}>
+                            <span className="block max-w-[180px] truncate" title={row.providerName || '—'}>{row.providerName || '—'}</span>
+                            {(row.contributors?.length ?? 0) > 1 && (
+                              <span className="text-[11px] text-[var(--muted)]"
+                                title={row.contributors?.map(source => `${source.providerId} · ${source.providerChannelId}`).join('\n')}>
+                                {row.contributors?.length} contributing mappings
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <span className="block max-w-[220px] truncate font-mono text-[11px] text-[var(--muted)]" title={[row.xmltvId, row.mappingId].filter(Boolean).join('\n') || '—'}>
                               {row.xmltvId || '—'}
                             </span>
                           </td>

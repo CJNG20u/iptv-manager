@@ -34,8 +34,7 @@ def _time(value):
 
 
 def _last_success(sources):
-    values = [source.get("lastSuccessAt") or source.get("lastCheckedAt") or source.get("checkedAt")
-              for source in sources]
+    values = [reliability.successful_at(source) for source in sources]
     return max((value for value in values if value), default="")
 
 
@@ -47,11 +46,10 @@ def _last_retry(sources):
 def _failure_evidence(source):
     """Require more than one failed probe before treating a source as down."""
     try:
-        consecutive = int(source.get("consecutiveFailures") or 0)
-        failures = int(source.get("failureCount") or 0)
+        failures = int(source.get("consecutiveFailures", source.get("failureCount")) or 0)
     except (TypeError, ValueError):
-        consecutive = failures = 0
-    return max(consecutive, failures) >= FAILURE_EVIDENCE
+        failures = 0
+    return failures >= FAILURE_EVIDENCE
 
 
 def _stream_health(ch, source):
@@ -79,7 +77,8 @@ def evaluate(ch, source, guide, start, provider_failures, mode, epg_fetched=""):
     if not ch.get("streams"):
         return dict(state=UNAVAILABLE, reason="no stream source configured",
                     streamState=UNAVAILABLE, epgState=HEALTHY,
-                    lastSuccessAt=epg_fetched or "", lastRetryAt="")
+                    lastSuccessAt="", lastRetryAt="", lastFailureAt="",
+                    lastEpgSuccessAt=epg_fetched or "")
     stream_state, stream_reason, stream_success, stream_retry = _stream_health(ch, source)
     epg_state, epg_reason = _epg_health(guide, start, provider_failures)
     selected = [stream_state] if mode == "stream" else [epg_state] if mode == "epg" else [
@@ -100,8 +99,10 @@ def evaluate(ch, source, guide, start, provider_failures, mode, epg_fetched=""):
         reason="; ".join(reasons),
         streamState=stream_state,
         epgState=epg_state,
-        lastSuccessAt=max((value for value in (stream_success, epg_fetched) if value), default=""),
+        lastSuccessAt=stream_success or "",
         lastRetryAt=stream_retry or "",
+        lastFailureAt=max(filter(None, (reliability.failed_at(item) for item in ch["streams"])), default=""),
+        lastEpgSuccessAt=epg_fetched or "",
     )
 
 
@@ -115,9 +116,10 @@ def transition(previous, decision, now, item_id, name, cooldown=RECOVERY_COOLDOW
         reason=decision["reason"],
         streamStatus=decision["streamState"],
         epgStatus=decision["epgState"],
-        lastSuccessAt=decision["lastSuccessAt"] or previous.get("lastSuccessAt", ""),
-        lastRetryAt=(stamp if decision["state"] in {UNAVAILABLE, PENDING}
-                     else decision["lastRetryAt"] or previous.get("lastRetryAt", "")),
+        lastSuccessAt=decision["lastSuccessAt"],
+        lastRetryAt=decision["lastRetryAt"],
+        lastFailureAt=decision.get("lastFailureAt", ""),
+        lastEpgSuccessAt=decision.get("lastEpgSuccessAt") or previous.get("lastEpgSuccessAt", ""),
         lastEvaluatedAt=stamp,
     )
     if decision["state"] == UNAVAILABLE:

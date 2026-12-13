@@ -142,24 +142,21 @@ def workspace_epg_matches(db, filters, start=None):
             if _workspace_matches(ch, filters)]
 
 
-def workspace_epg_channel(db, ch, assessment):
+def workspace_epg_channel(db, ch, assessment, start=None):
     """Selection-row projection; deliberately omits the programme timeline."""
     feed = feed_id(ch)
     provider = assessment.provider
     key = assessment.key
     config = ch.get("epgOverride") or {}
-    start = engine.now()
+    start = start or engine.now()
     full_id = (schedules.identity(provider, key, feed,
                                   config.get("customXmltvUrl", "") if provider == "custom" else "")
                if provider and key else None)
     provider_name = schedules.provider_name(db, provider)
     stream_reliability = reliability.summary(ch)
     audit = epg_verification.audit_for(db, ch["id"])
-    if not epg_verification.compatible(audit, ch, provider, key):
-        audit = None
-    verification = audit or epg_verification.assess(
-        db, ch, start, provider, key, assessment.schedule, assessment.fetched, config,
-        compare=False)
+    verification = epg_verification.current(
+        db, ch, start, provider, key, assessment.schedule, assessment.fetched, config, audit)
     return {
         **ch,
         **epg_verification.fields(verification),
@@ -178,8 +175,8 @@ def workspace_epg_channel(db, ch, assessment):
             providerName=provider_name, xmltvId=feed,
             timezone=(ch.get("feed") or {}).get("timezone", "UTC"),
             timezoneOffsetHours=(ch.get("feed") or {}).get("timezoneOffsetHours", 0),
-            coverageHours=0, matchConfidence=100, status="verified",
-            lastFetchedAt=assessment.fetched)] if provider else [],
+            coverageHours=0, matchConfidence=verification["epgConfidenceScore"], status="verified",
+            lastFetchedAt=assessment.fetched)] if assessment.schedule and provider else [],
         "currentProgramme": None,
         "upcomingProgramme": None,
         "hasCurrentProgramme": False,
@@ -208,7 +205,7 @@ def workspace_epg_query(db, filters, page=0, limit=50, sort="name_asc", start=No
                 membership[feed].append(playlist["id"])
     channels = []
     for ch, assessment in selected:
-        value = workspace_epg_channel(db, ch, assessment)
+        value = workspace_epg_channel(db, ch, assessment, start)
         value["playlistIds"] = membership.get(feed_id(ch), [])
         channels.append(value)
     return {"channels": channels, "total": total, "page": page, "pageSize": limit,
@@ -220,9 +217,9 @@ def potential_feed_ids():
     return {feed for site in schedules.provider_index().values() for feed in site}
 
 
-def _programme_summary(schedule, cid, provider, start):
-    programmes = [schedules.programme(cid, schedule[slot], provider or "EPG")
-                  for slot in sorted(schedule)]
+def _programme_summary(db, schedule, cid, provider, start):
+    programmes = schedules.timeline(cid, schedule, provider,
+                                    lambda site: schedules.provider_name(db, site) or "EPG")
     current = next((p for p in programmes
                     if p["startTime"] <= start.isoformat() < p["endTime"]), None)
     upcoming = next((p for p in programmes if p["startTime"] > start.isoformat()), None)
@@ -272,10 +269,6 @@ def classification(schedule, start, config=None, days=3):
     return "missing"
 
 
-def epg_audit_map(db):
-    return epg_verification.audit_map(db)
-
-
 def epg_audit_for(db, channel_id):
     return epg_verification.audit_for(db, channel_id)
 
@@ -298,13 +291,10 @@ def with_epg(db, ch, start, assessment=None, audit=None):
     status, schedule, provider, fetched, key = assessment or assess_epg(db, ch, start)
     hours = coverage_hours(schedule)
     config = ch.get("epgOverride") or {}
-    if not epg_verification.compatible(audit, ch, provider, key):
-        audit = None
-    verification = audit or epg_verification.assess(
-        db, ch, start, provider, key, schedule, fetched, config, compare=False)
+    verification = epg_verification.current(db, ch, start, provider, key, schedule, fetched, config, audit)
     full_id = schedules.identity(provider, key, feed, config.get("customXmltvUrl", "") if provider == "custom" else "") if provider and key else None
     provider_name = schedules.provider_name(db, provider)
-    programmes, current, upcoming = _programme_summary(schedule, ch["id"], provider_name, start)
+    programmes, current, upcoming = _programme_summary(db, schedule, ch["id"], provider, start)
     full_dates = len(engine.schedule_days(schedule, start)) == 3
     reason = None
     if not schedule:
@@ -323,7 +313,8 @@ def with_epg(db, ch, start, assessment=None, audit=None):
             "epgProviders": [dict(providerId=full_id or provider, providerSite=provider, providerChannelId=key,
                                   providerName=provider_name, xmltvId=feed, timezone=ch["feed"]["timezone"],
                                   timezoneOffsetHours=ch["feed"]["timezoneOffsetHours"], coverageHours=hours,
-                                  matchConfidence=100, status="verified", lastFetchedAt=fetched)] if schedule and provider else [],
+                                  matchConfidence=verification["epgConfidenceScore"], status="verified",
+                                  lastFetchedAt=fetched)] if schedule and provider else [],
             # Schedule coverage is intentionally independent from whether a
             # programme is airing right now. A future-only guide is still valid.
             "currentProgramme": current, "upcomingProgramme": upcoming,

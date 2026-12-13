@@ -1,12 +1,14 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 from backend import engine, jobs, schedules, store
+from backend.cancellation import JobCancelled
 from backend.catalog import make_channel, stream
 from test_backend import TestClient, document
 
@@ -81,6 +83,77 @@ class SelfHealingTests(unittest.TestCase):
                 "SELECT version,m3u FROM releases WHERE deployment=? ORDER BY version",
                 (deployment["id"],)).fetchall()
         return result, current, saved_playlist, releases
+
+    def test_failed_probe_preserves_prior_success_and_ignores_epg_confidence(self):
+        start = engine.now()
+        feed = "Diagnostics.us@SD"
+        ch = self.channel(feed)
+        source = ch["streams"][0]
+        good = (start - timedelta(hours=1)).isoformat()
+        failed = (start - timedelta(minutes=30)).isoformat()
+        source.pop("lastSuccessAt")
+        source.update(lastCheckedAt=good, failureCount=5)
+        ch.update(epgConfidence="low", epgPotentialMismatch=True)
+        with store.database() as db:
+            store.put(db, "channel", ch)
+        jobs.record_probe(feed, source["id"], {"status": "unavailable", "checkedAt": failed})
+        self.save_guide(feed, start)
+        _, current, _, _ = self.run_publish(self.playlist([feed]), self.deployment(), start)
+        state = current["selfHealingState"][f"item-{feed}"]
+        self.assertEqual(state["state"], "pending")
+        self.assertEqual(current["channelCount"], 1)
+        self.assertEqual(state["lastSuccessAt"], good)
+        self.assertEqual(state["lastRetryAt"], failed)
+        self.assertEqual(state["lastFailureAt"], failed)
+        self.assertTrue(state["lastEpgSuccessAt"])
+        with store.database() as db:
+            self.assertEqual(store.channel(db, feed)["lastValidatedAt"], good)
+
+    def test_concurrent_workers_only_claim_one_refresh_for_the_same_deployment(self):
+        deployment = self.deployment()
+        with store.database() as db:
+            first = jobs.enqueue(db, "deployment_refresh", "First", {"id": deployment["id"]})
+            second = jobs.enqueue(db, "deployment_refresh", "Second", {"id": deployment["id"]})
+
+        def claim():
+            with store.database() as db:
+                return jobs.claim_job(db)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(lambda _: claim(), range(2)))
+        self.assertEqual(sum(job is not None and job["type"] == "deployment_refresh" for job in claims), 1)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (first["id"],)).fetchone()[0], "running")
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (second["id"],)).fetchone()[0], "queued")
+
+    def test_cancellation_during_render_retains_previous_release(self):
+        start = engine.now()
+        feed = "Cancel.us@SD"
+        ch = self.channel(feed)
+        with store.database() as db:
+            store.put(db, "channel", ch)
+        playlist = self.playlist([feed])
+        _, deployment, _, _ = self.run_publish(playlist, self.deployment(enabled=False), start)
+        with store.database() as db:
+            job = jobs.enqueue(db, "deployment_refresh", "Cancel during render", {"id": deployment["id"]})
+        route = "/playlists/self-healing/playlist.m3u?token=token"
+        previous = self.client.get(route).content
+        original_render = jobs.render
+
+        def cancel_then_render(*args, **kwargs):
+            self.assertTrue(self.client.delete(f"/api/v1/jobs/{job['id']}").json()["cancelled"])
+            return original_render(*args, **kwargs)
+
+        with patch.object(jobs, "render", side_effect=cancel_then_render), self.assertRaises(JobCancelled):
+            jobs.publish(job, deployment, playlist, [(ch, playlist["items"][0])], start, [])
+        self.assertEqual(self.client.get(route).content, previous)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM releases").fetchone()[0], 1)
+
+    def test_empty_playlist_is_rejected_with_self_healing_disabled(self):
+        start = engine.now()
+        with self.assertRaisesRegex(ValueError, "no enabled channels"):
+            self.run_publish(self.playlist([]), self.deployment(enabled=False), start)
 
     def test_100_channels_publish_80_then_recover_15_to_95(self):
         start = engine.now()

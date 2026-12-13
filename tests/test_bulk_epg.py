@@ -226,12 +226,15 @@ class BulkTests(unittest.TestCase):
         self.assertIn("<title>News</title>", xml)
         with store.database() as db:
             db.execute("UPDATE epg_bulk_programmes SET stop=0")
+            deployment = store.get(db, "deployment", deployment["id"])
+            job = jobs.enqueue(db, "deployment_refresh", "Provider outage", {})
         with self.assertRaises(ValueError):
             jobs.publish(job, deployment, playlist, [(feed, item)], now, [])
         self.assertEqual(client.get(root + "guide.xml").text, xml)
         bulk_epg.stage(io.BytesIO(guide().replace(b">News<", b">Updated programme<")), "iptv-epg-mx", "next")
         with store.database() as db:
             db.execute("UPDATE epg_bulk_sources SET generation='next' WHERE id='iptv-epg-mx'")
+            job = jobs.enqueue(db, "deployment_refresh", "Provider recovered", {})
         jobs.publish(job, deployment, playlist, [(feed, item)], now, [])
         self.assertEqual(client.get(root + "playlist.m3u").text, m3u)
         updated = client.get(root + "guide.xml").text

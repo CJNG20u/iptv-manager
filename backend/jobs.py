@@ -141,6 +141,7 @@ def update(db, job, **patch):
 
 def progress(job, detail, count, total):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
         if not status or status[0] == "cancelled":
             raise Cancelled
@@ -155,6 +156,7 @@ def progress(job, detail, count, total):
 
 def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callback=None):
     pending = defaultdict(list)
+    explicit_targets, custom_targets = set(), set()
     end = schedules.window(start, days)
     errors = set()
     deadline = time.monotonic() + engine.GRAB_BUDGET
@@ -170,11 +172,18 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
         if config.get("removed"):
             continue
         if config.get("customXmltvUrl") and config.get("approved"):
-            if config["customXmltvUrl"].startswith("upload:"):
+            url, key = config["customXmltvUrl"], config.get("exactXmltvId")
+            target = (url, feed, key)
+            if url.startswith("upload:") or target in custom_targets:
                 continue
+            if not key:
+                errors.add(f"Custom XMLTV {feed}: missing XMLTV channel ID")
+                continue
+            if time.monotonic() >= deadline:
+                return sorted({*errors, "EPG job reached its retrieval time budget"})
+            custom_targets.add(target)
             try:
-                schedules.retrieve_custom(config["customXmltvUrl"], feed, config["exactXmltvId"], start,
-                                          days, cancelled=cancelled)
+                schedules.retrieve_custom(url, feed, key, start, days, cancelled=cancelled)
             except Cancelled:
                 raise
             except Exception as exc:
@@ -189,10 +198,11 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
             continue
         choices = schedules.mappings(feed)
         primary = config.get("selectedSuggestionId")
-        if primary or config.get("locked") or item_mode != "automatic":
+        if primary or config.get("fallbackProviderIds") or config.get("locked") or item_mode != "automatic":
             identities = ([primary] if config.get("approved") else []) + config.get("fallbackProviderIds", [])
             explicit = [(site, row) for key in identities for site, row in choices
                         if schedules.identity(site, row.get("site_id"), feed) == key]
+            explicit_targets.update((site, feed) for site, _ in explicit)
             choices = explicit if config.get("locked") or item_mode != "automatic" else explicit + [
                 row for row in choices if row not in explicit]
         for rank, (site, row) in enumerate(choices):
@@ -201,6 +211,7 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
             for rank, (site, row) in enumerate(schedules.mappings(engine.AZTECA_NATIONAL)):
                 pending[rank, site].append((engine.AZTECA_NATIONAL, row))
     combined = defaultdict(dict)
+    attempted = set()
     for i, ((_, site), rows) in enumerate(sorted(pending.items())):
         cancellation.check(cancelled)
         if provider_callback is not None:
@@ -214,9 +225,13 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
                            f"affected feeds: {compact_ids(feed for feed, _ in rows)}")
                 continue
             for feed, row in rows:
-                if engine.has_current_programme(combined[feed], start) and len(
-                        engine.schedule_days(combined[feed], start, days=days)) == days:
+                target = (site, feed)
+                if target in attempted:
                     continue
+                if (target not in explicit_targets and engine.has_current_programme(combined[feed], start)
+                        and len(engine.schedule_days(combined[feed], start, days=days)) == days):
+                    continue
+                attempted.add(target)
                 cached, fetched, covers_window = cached_for_window(
                     db, site, feed, row, start, end, days)
                 if (fetched and datetime.fromisoformat(fetched) > start - timedelta(hours=2)
@@ -478,18 +493,20 @@ def check_streams(job, pairs, *, all_streams=False, select_working=False,
 
 def record_probe(cid, sid, result, prefs=None):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         if not prefs or "workingHours" not in prefs:
             prefs = reliability.preferences(get(db, "settings", "user") or {})
         ch = channel(db, cid)
         if not ch:
             return
-        for source in ch["streams"]:
-            if source["id"] == sid:
-                reliability.record_result(source, result, prefs)
+        source = next((source for source in ch["streams"] if source["id"] == sid), None)
+        if not source:
+            return
+        reliability.record_result(source, result, prefs)
         selected = reliability.selected_stream(ch)
         if ch.get("selectedStreamId") == sid:
             ch.update(streamStatus=result.get("status", "unavailable"),
-                      lastValidatedAt=result.get("checkedAt") or timestamp())
+                      lastValidatedAt=reliability.successful_at(source))
         elif selected:
             ch["streamStatus"] = selected.get("status", "not_tested")
         best = reliability.best_stream(ch)
@@ -788,16 +805,9 @@ def process_due_scheduled(db=None):
     """Run one due scheduled deployment refresh between discovery batches."""
     context = database() if db is None else _nullcontext(db)
     with context as connection:
-        schedule(connection)
-        row = connection.execute(
-            "SELECT body FROM jobs WHERE status='queued' AND "
-            "json_extract(body,'$.type')='deployment_refresh' AND "
-            "json_extract(body,'$.args.scheduled')=1 ORDER BY created LIMIT 1"
-        ).fetchone()
-        if not row:
-            return False
-        job = json.loads(row[0])
-        update(connection, job, status="running")
+        job = claim_job(connection, scheduled_only=True)
+    if not job:
+        return False
     try:
         result = execute(job)
     except Cancelled:
@@ -808,14 +818,10 @@ def process_due_scheduled(db=None):
         detail = provider_error_detail(exc)
         LOG.warning("Scheduled refresh %s failed (%s)", job["id"], detail)
         with database() as connection:
-            update(connection, job, status="failed",
-                   summary=str(exc) if isinstance(exc, ValueError) else detail,
-                   completedAt=timestamp())
-            deployment_failure_backoff(connection, job)
+            fail_job(connection, job, exc, detail)
         return True
     with database() as connection:
-        update(connection, job, status="completed", progress=100, summary=result,
-               completedAt=timestamp())
+        complete_job(connection, job, result)
     return True
 
 
@@ -906,6 +912,9 @@ def publish(job, deployment, playlist, pairs, start, failures):
     with database() as db:
         channels = {item["itemId"]: ch for ch, item in pairs}
         for item in ordered_items([item for _, item in pairs], playlist.get("folders", [])):
+            status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if not status or status[0] == "cancelled":
+                raise Cancelled
             ch = channels[item["itemId"]]
             if item.get("enabled") is False:
                 continue
@@ -938,6 +947,8 @@ def publish(job, deployment, playlist, pairs, start, failures):
                             "An added feed no longer has usable EPG. Previous release retained.")
                 else:
                     excluded += 1
+                    if item["itemId"] in required_epg:
+                        raise ValueError("An added feed is temporarily unavailable. Previous release retained.")
                     if entry["state"] == self_healing.RECOVERING:
                         recovering += 1
                     continue
@@ -968,9 +979,18 @@ def publish(job, deployment, playlist, pairs, start, failures):
                 configured, len(entries), excluded, bool(failures))
             if guard:
                 raise ValueError(guard)
+        elif not entries:
+            raise ValueError("Playlist has no enabled channels. Previous release retained.")
+        m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
+                            playlist.get("folders", []), catalog_country_names(db),
+                            playlist.get("organizationMode"))
         db.execute("BEGIN IMMEDIATE")
         current = get(db, "deployment", did)
-        if not current or db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] == "cancelled":
+        job_status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        if not current or not job_status or job_status[0] not in {"queued", "running"}:
+            raise Cancelled
+        if (current.get("updatedAt") != deployment.get("updatedAt")
+                or current.get("currentVersion") != deployment.get("currentVersion")):
             raise Cancelled
         latest = get(db, "playlist", playlist["id"])
         if not latest or latest["updatedAt"] != playlist["updatedAt"]:
@@ -994,9 +1014,6 @@ def publish(job, deployment, playlist, pairs, start, failures):
             raise ValueError(
                 f"EPG coverage degraded below the retained threshold ({context}). "
                 "Previous release retained.")
-        m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
-                            playlist.get("folders", []), catalog_country_names(db),
-                            playlist.get("organizationMode"))
         healing = dict(enabled=enabled, mode=mode if enabled else "",
                        configuredChannels=configured, publishedChannels=count["channels"],
                        excludedChannels=excluded, pendingChannels=pending,
@@ -1020,16 +1037,17 @@ def publish(job, deployment, playlist, pairs, start, failures):
                            selfHealingUpdatedAt=start.isoformat())
         put(db, "deployment", current)
         db.execute("DELETE FROM releases WHERE deployment=? AND version<=?", (did, version - 12))
-    result = f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
-    if enabled:
-        result += (f". Self-Healing: {count['channels']}/{configured} configured channels published, "
-                   f"{excluded} excluded, {pending} pending verification")
+        result = f"Published version {version}: {count['covered']}/{count['channels']} channels with schedules"
+        if enabled:
+            result += (f". Self-Healing: {count['channels']}/{configured} configured channels published, "
+                       f"{excluded} excluded, {pending} pending verification")
         if changed_events:
             result += ". " + "; ".join(
                 f"{event['event'].capitalize()} {event['name']} ({event['reason']})"
                 for event in changed_events[:5])
-    if failures:
-        result += ". Provider issues: " + "; ".join(sorted(failures)[:3])
+        if failures:
+            result += ". Provider issues: " + "; ".join(sorted(failures)[:3])
+        update(db, job, status="completed", progress=100, summary=result, completedAt=timestamp())
     return result
 
 
@@ -1048,6 +1066,11 @@ def run_epg_audit(job):
     cancellation.check(cancelled)
     with database() as db:
         ids = job["args"].get("ids") or sorted(discovery.workspace_channel_ids(db))
+        items_by_channel = defaultdict(list)
+        for playlist in collect(db, "playlist"):
+            mode = playlist.get("epgMatchingMode", "automatic")
+            for item in playlist["items"]:
+                items_by_channel[item["channelId"]].append((playlist, item, mode))
     counts = defaultdict(int)
     audited = 0
     for index, cid in enumerate(ids):
@@ -1058,6 +1081,22 @@ def run_epg_audit(job):
                 continue
             result = epg_verification.audit_channel(db, ch, start)
             result["id"] = cid
+            scoped = {}
+            item_results = []
+            for playlist, item, mode in items_by_channel.get(cid, []):
+                cancellation.check(cancelled)
+                scope = epg_verification.playlist_scope(ch, item, mode)
+                if scope == "global":
+                    continue
+                if scope not in scoped:
+                    scoped[scope] = epg_verification.audit_channel(db, ch, start, item=item, mode=mode)
+                item_results.append({**scoped[scope], "id": epg_verification.playlist_audit_id(playlist, item)})
+            db.execute("BEGIN IMMEDIATE")
+            status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if not status or status[0] == "cancelled":
+                raise Cancelled
+            for item_result in item_results:
+                put(db, "epg_audit", item_result)
             put(db, "epg_audit", result)
         audited += 1
         counts[result["epgConfidence"]] += 1
@@ -1175,7 +1214,8 @@ def schedule(db):
     if preferences.get("epgAuditEnabled") is True:
         interval = max(1, min(168, int(preferences.get("epgAuditIntervalHours", 24))))
         last_audit = db.execute(
-            "SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='epg_audit'").fetchone()[0]
+            """SELECT MAX(created) FROM jobs WHERE json_extract(body,'$.type')='epg_audit'
+            AND COALESCE(json_array_length(body,'$.args.ids'),0)=0""").fetchone()[0]
         due = engine.now() - timedelta(hours=interval)
         if (not last_audit or last_audit < due.isoformat()) and not any(
                 job["type"] == "epg_audit" for job in pending):
@@ -1184,6 +1224,28 @@ def schedule(db):
             and not revalidation_backoff_active(db)
             and due_stream_channel_ids(db, limit=1)):
         enqueue(db, "stream_revalidation", "Revalidate due streams", {"due": True})
+
+
+def claim_job(db, *, scheduled_only=False):
+    """Serialize scheduling and claims across readers of the shared job queue."""
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    schedule(db)
+    row = db.execute("""SELECT queued.body FROM jobs queued WHERE queued.status='queued'
+        AND (NOT ? OR (json_extract(queued.body,'$.type')='deployment_refresh'
+                       AND json_extract(queued.body,'$.args.scheduled')=1))
+        AND (json_extract(queued.body,'$.type')!='deployment_refresh' OR NOT EXISTS (
+            SELECT 1 FROM jobs running WHERE running.status='running'
+                AND json_extract(running.body,'$.type')='deployment_refresh'
+                AND json_extract(running.body,'$.args.id')=json_extract(queued.body,'$.args.id')
+        ))
+        ORDER BY CASE WHEN json_extract(queued.body,'$.type')='deployment_refresh' THEN 0 ELSE 1 END,
+            queued.created LIMIT 1""", (scheduled_only,)).fetchone()
+    if row:
+        job = json.loads(row[0])
+        update(db, job, status="running")
+        return job
+    return None
 
 
 def recover_interrupted(db):
@@ -1201,6 +1263,22 @@ def recover_interrupted(db):
     return recovered
 
 
+def fail_job(db, job, error, detail):
+    db.execute("BEGIN IMMEDIATE")
+    status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+    if status and status[0] == "running":
+        update(db, job, status="failed",
+               summary=str(error) if isinstance(error, ValueError) else detail, completedAt=timestamp())
+        deployment_failure_backoff(db, job)
+
+
+def complete_job(db, job, result):
+    db.execute("BEGIN IMMEDIATE")
+    status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+    if status and status[0] == "running":
+        update(db, job, status="completed", progress=100, summary=result, completedAt=timestamp())
+
+
 def worker():
     initialize()
     Thread(target=bulk_epg.worker, daemon=True, name="bulk-epg").start()
@@ -1208,20 +1286,14 @@ def worker():
         recover_interrupted(db)
     while True:
         with database() as db:
-            schedule(db)
-            row = db.execute("SELECT body FROM jobs WHERE status='queued' ORDER BY CASE WHEN json_extract(body,'$.type')='deployment_refresh' THEN 0 ELSE 1 END, created LIMIT 1").fetchone()
-            if row:
-                job = json.loads(row[0])
-                update(db, job, status="running")
-        if not row:
+            job = claim_job(db)
+        if not job:
             time.sleep(4)
             continue
         try:
             result = execute(job)
             with database() as db:
-                status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
-                if status not in {"cancelled", "paused"}:
-                    update(db, job, status="completed", progress=100, summary=result, completedAt=timestamp())
+                complete_job(db, job, result)
         except Cancelled:
             with database() as db:
                 update(db, job, status="cancelled", completedAt=timestamp())
@@ -1232,10 +1304,7 @@ def worker():
             detail = provider_error_detail(exc)
             LOG.warning("Job %s failed (%s)", job["id"], detail)
             with database() as db:
-                update(db, job, status="failed",
-                       summary=str(exc) if isinstance(exc, ValueError) else detail,
-                       completedAt=timestamp())
-                deployment_failure_backoff(db, job)
+                fail_job(db, job, exc, detail)
 
 
 if __name__ == "__main__":

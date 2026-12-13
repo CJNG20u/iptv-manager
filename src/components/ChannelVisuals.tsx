@@ -179,10 +179,12 @@ export const EpgConfidenceIndicator: React.FC<{
       className={`inline-flex items-center gap-1 font-medium whitespace-nowrap ${
         compact ? 'text-[11px]' : 'text-xs'
       } ${potentialMismatch ? 'text-rose-700 dark:text-rose-400' : meta.className}`}
-      title={potentialMismatch ? 'EPG mapping has review warnings' : meta.label}
+      title={potentialMismatch ? 'EPG mapping has review warnings' : 'Estimated mapping confidence from cached evidence'}
     >
       <Icon className={compact ? 'w-3 h-3 shrink-0' : 'w-3.5 h-3.5 shrink-0'} />
-      <span>{potentialMismatch ? 'Potential mismatch' : userVerified ? 'User verified' : meta.label}</span>
+      <span>{meta.label}</span>
+      {potentialMismatch && <span>· Potential mismatch</span>}
+      {userVerified && <span>· User verified</span>}
     </span>
   );
 };

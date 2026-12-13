@@ -655,7 +655,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       providerChannelName: s.providerChannelName, providerChannelId: s.providerChannelId, exactXmltvId: s.exactXmltvId,
       customXmltvUrl: s.customXmltvUrl ?? null, regionalFeed: s.regionalFeed, timezone: s.timezone,
       timezoneOffsetHours: s.timezoneOffsetHours, matchStatus: s.matchStatus, identityConfidence: s.identityConfidence,
-      approved: true, removed: false, userVerified: true,
+      approved: true, removed: false,
       ...(lock === undefined ? {} : { locked: lock }),
       ...(fallbackProviderIds ? { fallbackProviderIds } : {}),
     } });
