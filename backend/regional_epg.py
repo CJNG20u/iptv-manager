@@ -50,9 +50,7 @@ SOURCES = {
         "https://epgshare01.online/epgshare01/epg_ripper_MX1.xml.gz",
         {
             "AzCorazon.mx@SD": "Canal.TV.Azteca.Corazón.mx",
-            "Azteca7.mx@SD": "Canal.Azteca.7..(México).mx",
             "AztecaUno.mx@SD": "Canal.Azteca.Uno.mx",
-            "AztecaUno.mx@Plus1": "Canal.Azteca.Uno.-1.Hora.mx",
             "Canal5.mx@SD": "Canal.5.de.México.(XHGC).mx",
             "DistritoComedia.mx@SD": "Canal.Distrito.Comedia.mx",
             "GoldenPremier.mx@SD": "Canal.Golden.Premier.mx",

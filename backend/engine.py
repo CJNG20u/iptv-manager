@@ -101,7 +101,7 @@ def discover_providers(channels):
     return providers
 
 def grab_compatible_guide(mappings, workdir, timeout, started, *, usa=False, previous_date=False, days=3,
-                          cancelled=None):
+                          cancelled=None, request_timeout=15000):
     cancellation.check(cancelled)
     selected = ET.Element("channels")
     selected.extend(mappings.values())
@@ -114,7 +114,7 @@ def grab_compatible_guide(mappings, workdir, timeout, started, *, usa=False, pre
     first_date = started - timedelta(days=1) if lookback else started
     command = ["node", "-r", "@swc-node/register", "scripts/commands/epg/grab.ts",
                "--channels", str(channels), "--output", str(output), "--days", str(days + int(lookback)),
-               "--maxConnections", "2", "--timeout", "15000", "--delay", "250"]
+               "--maxConnections", "2", "--timeout", str(int(request_timeout)), "--delay", "250"]
     env = {**os.environ, "DATA_DIR": str(EPG / "temp/data"),
            "CURR_DATE": first_date.strftime("%Y-%m-%dT00:00:00Z")}
     log_path = workdir / "provider.log"

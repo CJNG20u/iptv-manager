@@ -13,6 +13,10 @@ from .network import download
 from .store import channel, database, get, put, timestamp
 
 MAX_GUIDE = engine.MAX_GUIDE
+DEFAULT_REQUEST_TIMEOUT = 15000
+# Site configs can request longer per-request timeouts. The grabber CLI
+# overrides every site, so keep the known slow providers above that floor.
+PROVIDER_REQUEST_TIMEOUTS = {"distro.tv": 60000}
 
 
 def unpack(payload):
@@ -76,8 +80,10 @@ def retrieve(site, batch, start, days, cancelled=None):
         payload = regional_epg.grab(site, batch, download, start, cancelled=cancelled)
     else:
         with tempfile.TemporaryDirectory() as scratch:
-            payload = engine.grab_compatible_guide(batch, Path(scratch), min(300, 40 + 20 * len(batch)),
-                                                   start, previous_date=True, days=days, cancelled=cancelled)
+            payload = engine.grab_compatible_guide(
+                batch, Path(scratch), min(300, 40 + 20 * len(batch)), start,
+                previous_date=True, days=days, cancelled=cancelled,
+                request_timeout=PROVIDER_REQUEST_TIMEOUTS.get(site, DEFAULT_REQUEST_TIMEOUT))
     cancellation.check(cancelled)
     schedules = engine.read_programmes(payload, batch, start, window(start, days))
     with database() as db:

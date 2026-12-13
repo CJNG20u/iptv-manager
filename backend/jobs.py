@@ -31,6 +31,15 @@ MAX_REVALIDATION_CHANNELS = 500
 MAX_ALTERNATIVE_STREAMS = reliability.MAX_ALTERNATIVES
 PROVIDER_ATTEMPTS = 2
 PROVIDER_RETRY_DELAY = 0.5
+RETAINED_COVERAGE = 0.8
+
+
+def compact_ids(ids, limit=8):
+    unique = list(dict.fromkeys(ids))
+    if not unique:
+        return "none"
+    shown = ", ".join(unique[:limit])
+    return shown + (f" (+{len(unique) - limit} more)" if len(unique) > limit else "")
 
 
 def provider_error_detail(error, limit=180):
@@ -47,6 +56,63 @@ def provider_transient(error):
     if isinstance(error, engine.ProviderUnavailable):
         return True
     return not isinstance(error, (ValueError, TypeError))
+
+
+def cached_for_window(db, site, feed, row, start, end, days):
+    """Return the provider cache and whether it covers every requested guide day."""
+    cached, fetched = schedules.cached(db, site, feed, row.get("site_id"), start, end)
+    complete = bool(cached) and len(engine.schedule_days(cached, start, days=days)) == days
+    return cached, fetched, complete
+
+
+def restore_cached(db, site, group, start, end, days, combined):
+    """Merge every usable cached programme and separate full vs partial windows."""
+    complete, incomplete = [], []
+    for feed, row in group.items():
+        cached, _, covers_window = cached_for_window(db, site, feed, row, start, end, days)
+        if cached:
+            engine.merge_schedule(combined[feed], cached)
+        (complete if covers_window else incomplete).append(feed)
+    return complete, incomplete
+
+
+def release_degraded(previous, count):
+    """Block empty, date-incomplete or materially smaller releases.
+
+    A single failed provider may reduce coverage slightly while other providers
+    and valid cached guides still carry the playlist. Losing more than 20% of
+    previously covered or date-complete channels, or most programmes per covered
+    channel, remains a hard failure.
+    """
+    if not previous:
+        return False
+    previous_covered = previous.get("covered", 0)
+    covered = count.get("covered", 0)
+    if previous_covered and not covered:
+        return True
+    previous_channels = max(1, previous.get("channels") or previous_covered or 1)
+    channels = max(1, count.get("channels") or covered or 1)
+
+    def lost_too_much(before, current):
+        if not before:
+            return False
+        if channels > previous_channels:
+            # Adding EPG-less channels changes the percentage without removing
+            # any previously covered channel.
+            return current < before * RETAINED_COVERAGE
+        return current / channels < before / previous_channels * RETAINED_COVERAGE
+
+    if previous_covered and lost_too_much(previous_covered, covered):
+        return True
+    if previous.get("allDates") and lost_too_much(
+            previous["allDates"], count.get("allDates", 0)):
+        return True
+    if previous.get("programmes") and covered:
+        previous_per_channel = previous["programmes"] / max(1, previous_covered)
+        current_per_channel = count.get("programmes", 0) / max(1, covered)
+        if current_per_channel < max(1, previous_per_channel / 2):
+            return True
+    return False
 
 
 def job_cancelled(job_id):
@@ -143,15 +209,17 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
         with database() as db:
             history = get(db, "provider_failure", site)
             if history and history["retry"] > timestamp():
-                errors.add(f"{site}: retry scheduled for {history['retry']}")
+                errors.add(f"{site}: retry scheduled for {history['retry']}; "
+                           f"affected feeds: {compact_ids(feed for feed, _ in rows)}")
                 continue
             for feed, row in rows:
                 if engine.has_current_programme(combined[feed], start) and len(
                         engine.schedule_days(combined[feed], start, days=days)) == days:
                     continue
-                cached, fetched = schedules.cached(db, site, feed, row.get("site_id"), start, end)
+                cached, fetched, covers_window = cached_for_window(
+                    db, site, feed, row, start, end, days)
                 if (fetched and datetime.fromisoformat(fetched) > start - timedelta(hours=2)
-                        and len(engine.schedule_days(cached, start, days=days)) == days):
+                        and covers_window):
                     engine.merge_schedule(combined[feed], cached)
                 else:
                     batch[feed] = row
@@ -179,23 +247,37 @@ def refresh_schedules(job, pairs, days, start, mode="automatic", provider_callba
                     time.sleep(PROVIDER_RETRY_DELAY)
             if retrieved is None:
                 detail = provider_error_detail(failure)
-                LOG.warning("Provider %s failed (%s)", site, detail)
-                errors.add(f"{site}: {detail}")
-                # Safe recovery: keep merging the provider's cached guide for
-                # this run even when the upstream is temporarily unavailable.
                 with database() as db:
-                    for feed, row in group.items():
-                        cached, _ = schedules.cached(db, site, feed, row.get("site_id"), start, end)
-                        if cached:
-                            engine.merge_schedule(combined[feed], cached)
+                    complete, incomplete = restore_cached(
+                        db, site, group, start, end, days, combined)
                     failures = (history or {}).get("count", 0) + 1
-                    put(db, "provider_failure", dict(id=site, count=failures, retry=(
-                        engine.now() + timedelta(minutes=min(120, 5 * 2 ** min(failures, 5)))).isoformat()))
+                    put(db, "provider_failure", dict(
+                        id=site, count=failures, reason=detail,
+                        feeds=list(group), retry=(
+                            engine.now() + timedelta(
+                                minutes=min(120, 5 * 2 ** min(failures, 5)))).isoformat()))
+                LOG.warning("Provider %s failed (%s); affected feeds: %s; cached window: %s; "
+                            "no cached window: %s", site, detail, compact_ids(group),
+                            compact_ids(complete), compact_ids(incomplete))
+                errors.add(f"{site}: {detail}; affected feeds: {compact_ids(group)}; "
+                           f"cached guide retained for {compact_ids(complete)}; "
+                           f"no cached guide for {compact_ids(incomplete)}")
                 batch_failed = True
                 break
             cancellation.check(cancelled)
-            if len(retrieved) < len(group):
-                errors.add(f"{site}: no usable programmes for one or more exact feeds")
+            missing = [feed for feed in group if feed not in retrieved]
+            if missing:
+                with database() as db:
+                    complete, incomplete = restore_cached(
+                        db, site, {feed: group[feed] for feed in missing},
+                        start, end, days, combined)
+                reason = "no usable programmes in the requested guide window"
+                LOG.warning("Provider %s returned %s for %s; cached window: %s; "
+                            "no cached window: %s", site, reason, compact_ids(missing),
+                            compact_ids(complete), compact_ids(incomplete))
+                errors.add(f"{site}: {reason}; affected feeds: {compact_ids(missing)}; "
+                           f"cached guide retained for {compact_ids(complete)}; "
+                           f"no cached guide for {compact_ids(incomplete)}")
             for feed, guide in retrieved.items():
                 engine.merge_schedule(combined[feed], guide)
         if batch and not batch_failed:
@@ -855,22 +937,18 @@ def publish(job, deployment, playlist, pairs, start, failures):
             row = db.execute("SELECT health FROM releases WHERE deployment=? AND version=?",
                              (did, current["currentVersion"])).fetchone()
             previous = json.loads(row[0]).get("coverage", {}) if row else None
-        if previous and (failures or not count["covered"] or job.get("args", {}).get("preserveGuide")):
+        if previous and release_degraded(previous, count):
             # A synchronization or addition must never replace a working guide
             # with empty, materially shorter, or date-incomplete programme data.
-            degraded = (
-                count["covered"] < previous.get("covered", 0)
-                or (previous.get("covered") and not count["covered"])
-                or (previous.get("allDates") and count["allDates"] < previous["allDates"])
-                or (previous.get("programmes")
-                    and count["programmes"] < max(1, previous["programmes"] // 2))
-            )
-            if degraded:
-                detail = "; ".join(sorted(failures)[:3])
-                if detail:
-                    raise ValueError(
-                        f"Provider failures reduced EPG coverage ({detail}). Previous release retained.")
-                raise ValueError("EPG coverage degraded. Previous release retained.")
+            detail = "; ".join(sorted(failures)[:3])
+            context = f"coverage {count['covered']}/{previous.get('covered', 0)}"
+            if detail:
+                raise ValueError(
+                    f"Provider failures reduced EPG coverage below the retained threshold "
+                    f"({context}; {detail}). Previous release retained.")
+            raise ValueError(
+                f"EPG coverage degraded below the retained threshold ({context}). "
+                "Previous release retained.")
         m3u, guide = render(entries, "__DEPLOYMENT_GUIDE_URL__", playlist.get("m3uHeader"),
                             playlist.get("folders", []), catalog_country_names(db),
                             playlist.get("organizationMode"))
