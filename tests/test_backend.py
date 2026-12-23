@@ -339,7 +339,7 @@ class ApiTests(unittest.TestCase):
         starter = self.client.post("/api/v1/import", json={"starter": True}).json()
         self.assertEqual(starter["name"], "XLab USA & Mexico")
         self.assertEqual(len(starter["items"]), 84)
-        source_ids = re.findall(r'tvg-id="([^"]+)"', (ASSETS/"XLab-USA-Mexico-Tampa.m3u").read_text())
+        source_ids = re.findall(r'tvg-id="([^"]+)"', (ASSETS/"XLab-USA-Mexico-Starter.m3u").read_text())
         self.assertEqual([i["publishedId"] for i in starter["items"]], source_ids)
         state = self.client.get("/api/v1/state").json()
         self.assertTrue(all(ch["streamStatus"] == "not_tested" for ch in state["channels"]))

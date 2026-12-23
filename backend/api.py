@@ -888,7 +888,7 @@ def remove_playlist(pid: str):
 def import_playlist(value: dict):
     try:
         starter = value.get("starter") is True
-        data = (ASSETS.joinpath("XLab-USA-Mexico-Tampa.m3u").read_bytes() if starter else
+        data = (ASSETS.joinpath("XLab-USA-Mexico-Starter.m3u").read_bytes() if starter else
                 download(value["url"]) if value.get("url") else value.get("text", "").encode())
         with database() as db:
             return import_m3u(db, "XLab USA & Mexico" if starter else value.get("name", "Imported M3U"),
